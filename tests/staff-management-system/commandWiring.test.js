@@ -49,7 +49,10 @@ const { canManageChecks } = jest.requireActual('../../modules/staff-management-s
 const mockActivityChecks = {
     canManageChecks,
     startActivityCheck: jest.fn().mockResolvedValue(),
-    endActivityCheckProcess: jest.fn().mockResolvedValue()
+    endActivityCheckProcess: jest.fn().mockResolvedValue(),
+    handleActivityCheckStart: jest.fn().mockResolvedValue(),
+    handleActivityCheckView: jest.fn().mockResolvedValue(),
+    handleActivityCheckEnd: jest.fn().mockResolvedValue()
 };
 
 const mockReviews = {
@@ -73,6 +76,7 @@ const mgmt = {
     ...mockReviews
 };
 const cmd = require('../../modules/staff-management-system/commands/staff-management');
+const acCmd = require('../../modules/staff-management-system/commands/activity-check');
 
 function makeInteraction(opts = {}) {
     const optionMap = opts.options || {};
@@ -213,31 +217,46 @@ describe('subcommand wiring', () => {
     });
 });
 
-describe('activity-check.start permission gate', () => {
-    // canManageChecks() is the command's own admin/role check (not the mocked
-    // checkStaffPermissions), so we drive it via the interaction's member.
-    test('starts when the member is an administrator', async () => {
-        const i = makeInteraction();
-        i.member = {
-            permissions: {has: () => true},
-            roles: {cache: {some: () => false}}
-        };
-        await cmd.subcommands['activity-check'].start(i);
-        expect(mgmt.startActivityCheck).toHaveBeenCalledWith(i.client, i, false);
+describe('standalone /activity-check command wiring', () => {
+    test('staff-management no longer exposes activity-check subcommands or options', () => {
+        expect(cmd.subcommands['activity-check']).toBeUndefined();
+        const opts = cmd.config.options({
+            configurations: {
+                'staff-management-system': {
+                    'activity-checks': {enableActivityChecks: true}
+                }
+            }
+        });
+        expect(opts.some(o => o.name === 'activity-check')).toBe(false);
     });
 
-    test('refuses and does not start when the member lacks permission', async () => {
-        const i = makeInteraction();
-        i.member = {
-            permissions: {has: () => false},
-            roles: {cache: {some: () => false}}
-        };
-        i.client.configurations['staff-management-system'].configuration = {supervisorRoles: ['sup']};
-        await cmd.subcommands['activity-check'].start(i);
-        expect(mgmt.startActivityCheck).not.toHaveBeenCalled();
-        expect(i.editReply).toHaveBeenCalledWith(expect.objectContaining({
-            content: expect.stringContaining('err-no-perm')
-        }));
+    test('activity-check.disabled reflects enableActivityChecks config', () => {
+        expect(acCmd.config.disabled({
+            configurations: {'staff-management-system': {'activity-checks': {enableActivityChecks: false}}}
+        })).toBe(true);
+        expect(acCmd.config.disabled({
+            configurations: {'staff-management-system': {'activity-checks': {enableActivityChecks: true}}}
+        })).toBe(false);
+    });
+
+    test('activity-check view option defines optional activity-check-id INTEGER', () => {
+        const viewOpt = acCmd.config.options.find(o => o.name === 'view');
+        const idOpt = viewOpt.options.find(o => o.name === 'activity-check-id');
+        expect(idOpt).toBeDefined();
+        expect(idOpt.type).toBe('INTEGER');
+        expect(idOpt.required).toBe(false);
+    });
+
+    test('start, view, and end forward to core activityChecks handlers', async () => {
+        const i = makeInteraction({options: {'activity-check-id': 42}});
+        await acCmd.subcommands.start(i);
+        expect(mgmt.handleActivityCheckStart).toHaveBeenCalledWith(i.client, i);
+
+        await acCmd.subcommands.view(i);
+        expect(mgmt.handleActivityCheckView).toHaveBeenCalledWith(i.client, i, 42);
+
+        await acCmd.subcommands.end(i);
+        expect(mgmt.handleActivityCheckEnd).toHaveBeenCalledWith(i.client, i);
     });
 });
 

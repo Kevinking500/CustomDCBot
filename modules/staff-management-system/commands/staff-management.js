@@ -1,9 +1,6 @@
-const { MessageFlags, EmbedBuilder } = require('discord.js');
+const { MessageFlags } = require('discord.js');
 const { localize } = require('../../../src/functions/localize');
-const {
-    applyFooter,
-    canViewRecordsOf
-} = require('../core/localHelpers');
+const { canViewRecordsOf } = require('../core/localHelpers');
 const {
     issueInfraction,
     getInfractionHistory,
@@ -18,11 +15,6 @@ const {
     submitReview,
     getReviewHistory
 } = require('../core/reviews');
-const {
-    canManageChecks,
-    startActivityCheck,
-    endActivityCheckProcess
-} = require('../core/activityChecks');
 const { generateUserPanel } = require('../core/panels');
 const {
     handleProfileView,
@@ -105,78 +97,6 @@ module.exports.subcommands = {
             await getPromotionHistory(i.client, i, user);
         }
     },
-    'activity-check': {
-        'start': async (i) => {
-            await i.deferReply({ flags: MessageFlags.Ephemeral });
-            if (!canManageChecks(i.client, i.member)) return i.editReply({
-                content: localize('staff-management-system', 'err-no-perm')
-            });
-            await startActivityCheck(i.client, i, false);
-        },
-        'view': async (i) => {
-            await i.deferReply({ flags: MessageFlags.Ephemeral });
-            if (!canManageChecks(i.client, i.member)) return i.editReply({
-                content: localize('staff-management-system', 'err-no-perm')
-            });
-
-            const ActivityCheck = i.client.models['staff-management-system']['ActivityCheck'];
-            const ActivityCheckResponse = i.client.models['staff-management-system']['ActivityCheckResponse'];
-            const activeCheck = await ActivityCheck.findOne({
-                where: {status: 'ACTIVE'}
-            });
-
-            if (!activeCheck) {
-                const config = i.client.configurations['staff-management-system']['activity-checks'] || {};
-                const generalConfig = i.client.configurations['staff-management-system']['configuration'] || {};
-                let logChannelId = config.logChannel;
-                if (!logChannelId || (Array.isArray(logChannelId) && logChannelId.length === 0)) logChannelId = generalConfig.generalLogChannel;
-                if (Array.isArray(logChannelId)) logChannelId = logChannelId[0];
-
-                const channelPing = logChannelId
-                    ? `<#${logChannelId}>`
-                    : localize('staff-management-system', 'lbl-log-chan');
-
-                return i.editReply({
-                    content: localize('staff-management-system', 'info-ac-none', {c: channelPing})
-                });
-            }
-
-            const responseCount = await ActivityCheckResponse.count({
-                where: { activityCheckId: activeCheck.id }
-            });
-
-            const embed = applyFooter(i.client, new EmbedBuilder()
-                .setTitle(localize('staff-management-system', 'ac-live-title'))
-                .setColor('Blue')
-                .setDescription(
-                    `**${localize('staff-management-system', 'general-ends')}:** <t:${Math.floor(new Date(activeCheck.endTime).getTime() / 1000)}:R>\n` +
-                    `**${localize('staff-management-system', 'general-chan')}:** <#${activeCheck.channelId}>\n` +
-                    `**${localize('staff-management-system', 'ac-tot-res')}:** ${responseCount}`
-                )
-            );
-            await i.editReply({
-                embeds: [embed]
-            });
-        },
-        'end': async (i) => {
-            await i.deferReply({ flags: MessageFlags.Ephemeral });
-            if (!canManageChecks(i.client, i.member)) return i.editReply({
-                content: localize('staff-management-system', 'err-no-perm')
-            });
-
-            const ActivityCheck = i.client.models['staff-management-system']['ActivityCheck'];
-            const activeCheck = await ActivityCheck.findOne({ where: { status: 'ACTIVE' } });
-
-            if (!activeCheck) return i.editReply({
-                content: localize('staff-management-system', 'err-ac-noact')
-            });
-
-            await endActivityCheckProcess(i.client, activeCheck);
-            await i.editReply({
-                content: localize('staff-management-system', 'succ-ac-end')
-            });
-        }
-    },
     'profile': {
         'view': async (i) => {
             await i.deferReply({
@@ -224,7 +144,6 @@ module.exports.config = {
 
         const infractionsConfig = client.configurations['staff-management-system']['infractions'] || {};
         const promotionsConfig = client.configurations['staff-management-system']['promotions'] || {};
-        const activityChecksConfig = client.configurations['staff-management-system']['activity-checks'] || {};
         const profilesConfig = client.configurations['staff-management-system']['profiles'] || {};
         const reviewsConfig = client.configurations['staff-management-system']['reviews'] || {};
 
@@ -385,40 +304,6 @@ module.exports.config = {
                                 required: true
                             }
                         ]
-                    }
-                ]
-            });
-        }
-
-        if (activityChecksConfig.enableActivityChecks) {
-            array.push({
-                type: 'SUB_COMMAND_GROUP',
-                name: 'activity-check',
-                description: localize('staff-management-system', 'cmd-desc-ac'),
-                options: [
-                    {
-                        type: 'SUB_COMMAND',
-                        name: 'start',
-                        description: localize('staff-management-system', 'cmd-desc-ac-start'),
-                        options: [
-                            {
-                                type: 'CHANNEL',
-                                name: 'channel',
-                                description: localize('staff-management-system', 'cmd-desc-ac-start-channel'),
-                                required: false,
-                                channelTypes: [0]
-                            }
-                        ]
-                    },
-                    {
-                        type: 'SUB_COMMAND',
-                        name: 'view',
-                        description: localize('staff-management-system', 'cmd-desc-ac-view')
-                    },
-                    {
-                        type: 'SUB_COMMAND',
-                        name: 'end',
-                        description: localize('staff-management-system', 'cmd-desc-ac-end')
                     }
                 ]
             });

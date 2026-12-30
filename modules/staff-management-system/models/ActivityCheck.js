@@ -39,6 +39,26 @@ module.exports = class StaffManagementActivityCheck extends Model {
             isAutomated: {
                 type: DataTypes.BOOLEAN,
                 defaultValue: false
+            },
+            reminderSent: {
+                type: DataTypes.BOOLEAN,
+                defaultValue: false
+            },
+            reminderDisabled: {
+                type: DataTypes.BOOLEAN,
+                defaultValue: false
+            },
+            expectedCount: {
+                type: DataTypes.INTEGER,
+                allowNull: true
+            },
+            respondedCount: {
+                type: DataTypes.INTEGER,
+                allowNull: true
+            },
+            exemptedCount: {
+                type: DataTypes.INTEGER,
+                allowNull: true
             }
         }, {
             tableName: 'staff_management_activity_checks',

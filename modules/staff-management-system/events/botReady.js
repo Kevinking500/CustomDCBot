@@ -11,7 +11,10 @@ const {
     scheduleStatusExpiry,
     updateAllStatusBoards
 } = require('../core/staffStatus');
-const { initActivityCheckAutomation } = require('../core/activityChecks');
+const {
+    initActivityCheckAutomation,
+    restoreActiveActivityChecks
+} = require('../core/activityChecks');
 const suspension_check_job = 'staff-management-checks';
 
 registerProtectedMessageProvider(async (client) => {
@@ -73,6 +76,7 @@ module.exports.run = async (client) => {
     }
 
     try {
+        await restoreActiveActivityChecks(client);
         initActivityCheckAutomation(client);
     } catch (e) {
         client.logger.error(localize('staff-management-system', 'log-sched-fail', {

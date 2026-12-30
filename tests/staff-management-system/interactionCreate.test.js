@@ -213,6 +213,49 @@ describe('activity-check ac-respond', () => {
             expect.objectContaining({content: 'staff-management-system.info-ac-alr-conf'})
         );
     });
+
+    test('supports ID-suffixed ac-respond_7 customIds', async () => {
+        const client = acClient({activeCheck: {id: 7}});
+        const interaction = baseInteraction('staff-mgmt_ac-respond_7', {message: {id: 'other-msg'}});
+        await handler.run(client, interaction);
+        expect(client.models['staff-management-system'].ActivityCheck.findOne).toHaveBeenCalledWith({
+            where: {id: 7, status: 'ACTIVE'}
+        });
+        expect(interaction.reply).toHaveBeenCalledWith(
+            expect.objectContaining({content: 'staff-management-system.succ-ac-log'})
+        );
+    });
+
+    test('routes ac-respondents_7 to show all respondents ephemerally with required count', async () => {
+        const client = acClient({activeCheck: {id: 7}});
+        client.models['staff-management-system'].ActivityCheck.findByPk = jest.fn().mockResolvedValue({
+            id: 7,
+            status: 'ACTIVE',
+            channelId: 'c1',
+            messageId: 'm1',
+            targetRoles: JSON.stringify(['staff'])
+        });
+        client.models['staff-management-system'].ActivityCheckResponse.findAll = jest.fn().mockResolvedValue([
+            {userId: 'u1'},
+            {userId: 'u2'}
+        ]);
+        const members = [
+            {id: 'u1', user: {bot: false}, roles: {cache: {some: () => true}}},
+            {id: 'u2', user: {bot: false}, roles: {cache: {some: () => true}}},
+            {id: 'u3', user: {bot: false}, roles: {cache: {some: () => true}}}
+        ];
+        const interaction = baseInteraction('staff-mgmt_ac-respondents_7', {
+            guild: {
+                id: 'g1',
+                members: {cache: {filter: (fn) => ({size: members.filter(fn).length})}}
+            }
+        });
+        await handler.run(client, interaction);
+        const embed = interaction.reply.mock.calls[0][0].embeds[0];
+        expect(embed.title).toBe('staff-management-system.ac-respondents-title(id=7)');
+        expect(embed.description).not.toContain('Activity Check ID:');
+        expect(embed.description).toContain('2 / 3');
+    });
 });
 describe('panel and infraction history gating', () => {
     const supervisor = {

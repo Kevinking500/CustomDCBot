@@ -140,12 +140,17 @@ describe('staff-management-system models', () => {
         expect(options.tableName).toBe('staff_management_promotions');
     });
 
-    test('ActivityCheck: ACTIVE default status, isAutomated default false', () => {
+    test('ActivityCheck: ACTIVE default status, isAutomated, reminderSent and reminderDisabled default false', () => {
         const {attributes} = load('ActivityCheck');
         expect(attributes.messageId.allowNull).toBe(false);
         expect(attributes.status.defaultValue).toBe('ACTIVE');
         expect(attributes.respondedUsers.defaultValue).toBe('[]');
         expect(attributes.isAutomated.defaultValue).toBe(false);
+        expect(attributes.reminderSent.defaultValue).toBe(false);
+        expect(attributes.reminderDisabled.defaultValue).toBe(false);
+        expect(attributes.expectedCount.allowNull).toBe(true);
+        expect(attributes.respondedCount.allowNull).toBe(true);
+        expect(attributes.exemptedCount.allowNull).toBe(true);
     });
 
     test('ActivityCheckResponse: unique (activityCheckId,userId) index', () => {

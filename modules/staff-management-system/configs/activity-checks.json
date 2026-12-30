@@ -19,6 +19,11 @@
       "displayName": "Automation"
     },
     {
+      "id": "reminders",
+      "icon": "fa-solid fa-bell",
+      "displayName": "Reminders"
+    },
+    {
       "id": "results",
       "icon": "fa-solid fa-check-to-slot",
       "displayName": "Results & Logging"
@@ -55,6 +60,14 @@
       "default": 24
     },
     {
+      "name": "showViewRespondentsButton",
+      "category": "general",
+      "humanName": "Show 'View Respondents' Button",
+      "description": "If enabled, a 'View Respondents' button is displayed on the activity check message so staff can see who has responded.",
+      "type": "boolean",
+      "default": false
+    },
+    {
       "name": "checkMessage",
       "category": "general",
       "humanName": "Activity Check Embed",
@@ -63,12 +76,20 @@
       "allowEmbed": true,
       "params": [
         {
+          "name": "ac-id",
+          "description": "The unique numeric ID of this activity check."
+        },
+        {
           "name": "end-time",
           "description": "The Discord timestamp when the check ends."
         },
         {
           "name": "duration",
           "description": "The configured duration in hours."
+        },
+        {
+          "name": "required-responses",
+          "description": "The total number of staff members required to respond to this activity check."
         },
         {
           "name": "staff-mention",
@@ -84,7 +105,7 @@
         },
         {
           "name": "initiator",
-          "description": "The user who iniated the activity check. This will show 'system' if it was an automated check."
+          "description": "The username of the user who initiated the activity check. This will show 'System' if it was an automated check."
         }
       ],
       "default": {
@@ -93,14 +114,14 @@
         "embeds": [
           {
             "author": {
-              "name": "Signed, %initiator%"
+              "name": "Signed, %initiator% | Activity Check ID: %ac-id%"
             },
             "title": "📋 Staff Activity Check",
             "description": "Please confirm your activity by clicking the button below before %end-time%. This activity check will stay open for %duration% hour(s), and members who do not respond before it ends may be marked as failed unless they qualify for an exception.",
             "fields": [
               {
                 "name": "Quick info overview",
-                "value": "Ends at: %end-time%\nDuration: %duration% hour(s)"
+                "value": "Ends at: %end-time%\nDuration: %duration% hour(s)\nResponses required: %required-responses%"
               }
             ],
             "color": "#3498db"
@@ -117,12 +138,20 @@
       "allowEmbed": true,
       "params": [
         {
+          "name": "ac-id",
+          "description": "The unique numeric ID of this activity check."
+        },
+        {
           "name": "end-time",
           "description": "The Discord timestamp when the check ended."
         },
         {
           "name": "duration",
           "description": "The configured duration in hours."
+        },
+        {
+          "name": "required-responses",
+          "description": "The total number of staff members required to respond to this activity check."
         },
         {
           "name": "staff-mention",
@@ -138,7 +167,7 @@
         },
         {
           "name": "initiator",
-          "description": "The user who iniated the activity check. This will show 'system' if it was an automated check."
+          "description": "The username of the user who initiated the activity check. This will show 'System' if it was an automated check."
         },
         {
           "name": "responded-count",
@@ -151,14 +180,14 @@
         "embeds": [
           {
             "author": {
-              "name": "Signed, %initiator%"
+              "name": "Signed, %initiator% | Activity Check ID: %ac-id%"
             },
             "title": "📋 Staff Activity Check (ended)",
             "description": "This activity check has concluded.",
             "fields": [
               {
                 "name": "Quick info overview",
-                "value": "Ended at: %end-time%\nDuration: %duration% hour(s)\nTotal responses: %responded-count%"
+                "value": "Ended at: %end-time%\nDuration: %duration% hour(s)\nTotal responses: %responded-count% / %required-responses%"
               }
             ],
             "color": "#FF0000"
@@ -265,6 +294,130 @@
       "maxValue": 4,
       "default": 1,
       "dependsOn": "automatedChecks"
+    },
+    {
+      "name": "autoEndWhenAllResponded",
+      "category": "automation",
+      "humanName": "Automatically end activity check when everyone has responded",
+      "description": "If enabled, the activity check ends automatically once all non-exempt required staff members have responded.",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "name": "enableReminder",
+      "category": "reminders",
+      "humanName": "Enable Activity Check Reminder",
+      "description": "If enabled, the bot sends a reminder message a set number of hours before an active activity check ends.",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "name": "reminderHoursBefore",
+      "category": "reminders",
+      "humanName": "Reminder Hours Before End",
+      "description": "How many hours before the activity check ends the reminder message should be sent.",
+      "type": "integer",
+      "minValue": 1,
+      "maxValue": 168,
+      "default": 6,
+      "dependsOn": "enableReminder"
+    },
+    {
+      "name": "reminderChannel",
+      "category": "reminders",
+      "humanName": "Reminder Channel",
+      "description": "Channel where the reminder message is posted. Leave empty to send the reminder in the same channel as the activity check.",
+      "type": "channelID",
+      "channelTypes": [
+        "GUILD_TEXT",
+        "GUILD_NEWS"
+      ],
+      "default": "",
+      "allowNull": true,
+      "dependsOn": "enableReminder"
+    },
+    {
+      "name": "reminderMessage",
+      "category": "reminders",
+      "humanName": "Activity Check Reminder Embed",
+      "description": "The reminder message sent before the activity check ends.",
+      "type": "string",
+      "allowEmbed": true,
+      "dependsOn": "enableReminder",
+      "params": [
+        {
+          "name": "ac-id",
+          "description": "The unique numeric ID of this activity check."
+        },
+        {
+          "name": "end-time",
+          "description": "The Discord timestamp when the check ends."
+        },
+        {
+          "name": "hours",
+          "description": "Configured reminder lead time in hours."
+        },
+        {
+          "name": "duration",
+          "description": "The configured duration in hours."
+        },
+        {
+          "name": "message-link",
+          "description": "Link to the original activity check message."
+        },
+        {
+          "name": "responded-count",
+          "description": "Number of staff members who have already responded."
+        },
+        {
+          "name": "required-responses",
+          "description": "The total number of staff members required to respond to this activity check."
+        },
+        {
+          "name": "pending-count",
+          "description": "Number of non-exempt staff members who have not responded yet."
+        },
+        {
+          "name": "staff-mention",
+          "description": "Mention of the configured staff role(s)."
+        },
+        {
+          "name": "non-responded-mention",
+          "description": "Mentions of non-exempt staff members who have not responded yet."
+        },
+        {
+          "name": "supervisor-mention",
+          "description": "Mention of the configured supervisor role(s)."
+        },
+        {
+          "name": "management-mention",
+          "description": "Mention of the configured management role(s)."
+        },
+        {
+          "name": "initiator",
+          "description": "The username of the user who initiated the activity check (or System)."
+        }
+      ],
+      "default": {
+        "_schema": "v3",
+        "content": "%staff-mention%",
+        "embeds": [
+          {
+            "author": {
+              "name": "Signed, %initiator% | Activity Check ID: %ac-id%"
+            },
+            "title": "⏰ Activity Check Reminder",
+            "description": "This is a reminder that Activity Check **#%ac-id%** ends at %end-time%. Please confirm your activity on the original message if you haven't already: %message-link%",
+            "fields": [
+              {
+                "name": "Progress",
+                "value": "Responded: %responded-count% / %required-responses%\nNot yet responded: %pending-count%"
+              }
+            ],
+            "color": "#f1c40f"
+          }
+        ]
+      }
     },
     {
       "name": "logChannel",

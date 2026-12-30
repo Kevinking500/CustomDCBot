@@ -316,7 +316,7 @@ async function updateStatusBoard(client, type) {
 
         const listLines = activeRows.map(r => {
             const notePart = r.note && String(r.note).trim() ? ` (${String(r.note).trim().slice(0, 80)})` : '';
-            return `• <@${r.userId}> — ${localize('staff-management-system', 'label-end')}: ${formatDate(r.endDate)}${notePart}`;
+            return `• <@${r.userId}> - ${localize('staff-management-system', 'label-end')}: ${formatDate(r.endDate)}${notePart}`;
         });
         let listText = listLines.length ? listLines.join('\n') : localize('staff-management-system', 'info-none');
         if (listText.length > 3500) listText = `${listText.slice(0, 3490)}\n...`;

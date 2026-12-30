@@ -40,6 +40,12 @@ const {
 } = require('../core/staffStatus');
 const { localize } = require('../../../src/functions/localize');
 const { buttonHandlers: dutyHandlers } = require('../core/duty');
+const {
+    handleActivityCheckRespondButton,
+    handleViewRespondentsButton,
+    handleToggleReminderButton,
+    handleAcAnalysisButton
+} = require('../core/activityChecks');
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, EmbedBuilder, MessageFlags, ModalBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
 
 /**
@@ -423,61 +429,18 @@ module.exports.run = async (client, interaction) => {
             });
         }
 
-        // ----- Activity checks button -----
+        // ----- Activity checks buttons -----
         if (action === 'ac-respond') {
-            const ActivityCheck = client.models['staff-management-system']['ActivityCheck'];
-            const ActivityCheckResponse = client.models['staff-management-system']['ActivityCheckResponse'];
-
-            const activeCheck = await ActivityCheck.findOne({
-                where: {
-                    status: 'ACTIVE',
-                    messageId: interaction.message.id
-                }
-            });
-
-            if (!activeCheck) return interaction.reply({
-                content: localize('staff-management-system', 'err-ac-alr-end'),
-                flags: MessageFlags.Ephemeral
-            });
-
-            const targetRoles = JSON.parse(activeCheck.targetRoles || '[]');
-            const hasRole = targetRoles.length === 0 || interaction.member.roles.cache.some(r => targetRoles.includes(r.id));
-            if (!hasRole) return interaction.reply({
-                content: localize('staff-management-system', 'err-ac-not-req'),
-                flags: MessageFlags.Ephemeral
-            });
-
-            const existingResponse = await ActivityCheckResponse.findOne({
-                where: {
-                    activityCheckId: activeCheck.id,
-                    userId: interaction.user.id
-                }
-            });
-
-            if (existingResponse) return interaction.reply({
-                content: localize('staff-management-system', 'info-ac-alr-conf'),
-                flags: MessageFlags.Ephemeral
-            });
-
-            try {
-                await ActivityCheckResponse.create({
-                    activityCheckId: activeCheck.id,
-                    userId: interaction.user.id
-                });
-            } catch (e) {
-                if (e.name === 'SequelizeUniqueConstraintError') {
-                    return interaction.reply({
-                        content: localize('staff-management-system', 'info-ac-alr-conf'),
-                        flags: MessageFlags.Ephemeral
-                    });
-                }
-                throw e;
-            }
-
-            return interaction.reply({
-                content: localize('staff-management-system', 'succ-ac-log'),
-                flags: MessageFlags.Ephemeral
-            });
+            return handleActivityCheckRespondButton(client, interaction, parts[2]);
+        }
+        if (action === 'ac-respondents') {
+            return handleViewRespondentsButton(client, interaction, parts[2]);
+        }
+        if (action === 'ac-toggle-rem') {
+            return handleToggleReminderButton(client, interaction, parts[2]);
+        }
+        if (action === 'ac-analysis') {
+            return handleAcAnalysisButton(client, interaction, parts[2]);
         }
 
     } catch (e) {
