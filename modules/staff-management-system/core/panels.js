@@ -493,12 +493,12 @@ async function generatePanelShifts(client, targetUser) {
         });
 
         const totalShifts = shifts.length;
-        const totalSeconds = shifts.reduce((sum, s) => sum + (parseInt(s.duration) || 0), 0);
+        const totalSeconds = shifts.reduce((sum, s) => sum + (parseInt(s.duration, 10) || 0), 0);
 
         const breakdown = {};
         shifts.forEach(log => {
             const t = log.type || 'Staff';
-            breakdown[t] = (breakdown[t] || 0) + (parseInt(log.duration) || 0);
+            breakdown[t] = (breakdown[t] || 0) + (parseInt(log.duration, 10) || 0);
         });
         const breakdownStr = Object.entries(breakdown).sort((a, b) => b[1] - a[1]).map(([type, sec]) => `• ${type}: ${formatDuration(sec)}`).join('\n') || localize('staff-management-system', 'info-none');
 
@@ -532,7 +532,7 @@ async function generatePanelShifts(client, targetUser) {
                         duration: {[Op.not]: null}
                     }
                 });
-                const recentSeconds = recentShifts.reduce((sum, s) => sum + (parseInt(s.duration) || 0), 0);
+                const recentSeconds = recentShifts.reduce((sum, s) => sum + (parseInt(s.duration, 10) || 0), 0);
                 const requiredSeconds = bestQuota.hours * 3600;
                 const isMet = recentSeconds >= requiredSeconds;
 

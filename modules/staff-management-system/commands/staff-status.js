@@ -3,9 +3,7 @@ const { localize } = require('../../../src/functions/localize');
 const { getConfig } = require('../core/localHelpers');
 const {
     sendStatusDm,
-    isStatusTypeEnabled,
     logStatusChange,
-    getStatusMeta,
     handleStatusRequest,
     handleStatusView,
     handleStatusList,
@@ -15,7 +13,6 @@ const {
     handleStatusExtend,
     scheduleStatusExpiry,
     handleStatusExtendSubmit,
-    generateStatusHistoryResponse,
     handleStatusHistPage
 } = require('../core/staffStatus');
 const { rejectIfQuarantined } = require('../core/antiRaid');

@@ -122,11 +122,11 @@ module.exports.run = async (client) => {
     schedule.scheduleJob(suspension_check_job, '0 * * * *', async () => {
         if (!client.botReadyAt) return;
 
-        const guild = client.guilds.cache.get(client.guildID);
-        if (!guild) return;
+        const targetGuild = client.guilds.cache.get(client.guildID);
+        if (!targetGuild) return;
 
         try {
-            await checkExpiredSuspensions(client, guild);
+            await checkExpiredSuspensions(client, targetGuild);
         } catch (e) {
             client.logger.error(localize('staff-management-system', 'log-err-exp-susp', {
                 error: e.message

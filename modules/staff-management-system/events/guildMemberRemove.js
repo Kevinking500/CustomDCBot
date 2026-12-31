@@ -1,4 +1,3 @@
-const { Op } = require('sequelize');
 const { localize } = require('../../../src/functions/localize');
 
 module.exports.run = async (client, member) => {

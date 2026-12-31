@@ -368,7 +368,7 @@ function prepareEmbedTemplate(template) {
     if (typeof parsed === 'string') {
         try {
             parsed = JSON.parse(parsed);
-        } catch (e) {
+        } catch {
             return template;
         }
     }

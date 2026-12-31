@@ -314,7 +314,7 @@ async function resolveInfractionReference(client, reference) {
         const parts = parsed.pathname.split('/').filter(Boolean);
         if (parts.length !== 4 || parts[0] !== 'channels') return null;
         return Infraction.findOne({ where: { messageUrl: value } });
-    } catch (e) {
+    } catch {
         return null;
     }
 }
@@ -361,7 +361,7 @@ async function voidInfraction(client, interaction, reference) {
                 if (rolesToRestore.length > 0) await member.roles.add(rolesToRestore);
                 if (config.suspensionRole) await member.roles.remove(config.suspensionRole);
                 await profile.update({ isSuspended: false, suspendedRoles: JSON.stringify([]) });
-            } catch (e) {
+            } catch {
                 return interaction.editReply({
                     content: localize('staff-management-system', 'succ-void-fail', { caseId: record.caseId })
                 });

@@ -464,7 +464,7 @@ async function endActivityCheckProcess(client, activeCheck) {
 
             await msg.edit(endedMessage);
         }
-    } catch (e) {
+    } catch {
     }
 
     const messageLink = buildAcMessageLink(guild.id, activeCheck.channelId, activeCheck.messageId);

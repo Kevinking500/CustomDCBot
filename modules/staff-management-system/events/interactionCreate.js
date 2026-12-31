@@ -117,14 +117,14 @@ module.exports.run = async (client, interaction) => {
                         content: formatFriendlyDiscordError(e),
                         flags: MessageFlags.Ephemeral
                     });
-                } catch (err) {}
+                } catch {}
             } else {
                 try {
                     await interaction.followUp({
                         content: formatFriendlyDiscordError(e),
                         flags: MessageFlags.Ephemeral
                     });
-                } catch (err) {}
+                } catch {}
             }
         }
         return;
@@ -353,7 +353,6 @@ module.exports.run = async (client, interaction) => {
                 });
             }
 
-            const parts = interaction.customId.split('_');
             const targetId = parts[2];
             const selection = parts.slice(3).join('_');
 
@@ -512,7 +511,6 @@ module.exports.run = async (client, interaction) => {
 
         // ----- User panel buttons -----
         if (interaction.customId.startsWith('staff-mgmt_panel-')) {
-            const parts = interaction.customId.split('_');
             const targetId = parts[2];
             const page = parseInt(parts[3], 10);
             if (await rejectUnlessMayView(client, interaction, targetId)) return;
@@ -612,13 +610,13 @@ module.exports.run = async (client, interaction) => {
                 await interaction.reply({
                     content: formatFriendlyDiscordError(e),
                     flags: MessageFlags.Ephemeral
-            }); } catch (err) {}
+            }); } catch {}
         } else {
             try {
                 await interaction.followUp({
                     content: formatFriendlyDiscordError(e),
                     flags: MessageFlags.Ephemeral
-            }); } catch (err) {}
+            }); } catch {}
         }
     }
 };

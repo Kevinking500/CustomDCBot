@@ -264,7 +264,7 @@ async function sendShiftEndDm(client, member, shift) {
             },
             {
                 name: localize('staff-management-system', 'label-elapsed-time'),
-                value: `> ${formatDuration(parseInt(shift.duration) || 0)}`
+                value: `> ${formatDuration(parseInt(shift.duration, 10) || 0)}`
             }
         )
     );
@@ -427,7 +427,7 @@ async function buildDutyManagePayload(client, userId, shiftType, endedShift = nu
     }
 
     const totalShifts = completedShifts.length;
-    const totalSeconds = completedShifts.reduce((sum, s) => sum + (parseInt(s.duration) || 0), 0);
+    const totalSeconds = completedShifts.reduce((sum, s) => sum + (parseInt(s.duration, 10) || 0), 0);
     const avgSeconds = totalShifts > 0
         ? Math.floor(totalSeconds / totalShifts)
         : 0;
@@ -579,7 +579,7 @@ async function buildDutyTimePayload(client, interaction, shiftType) {
 
     const shifts = await Shift.findAll({ where: whereClause });
 
-    const totalSeconds = shifts.reduce((sum, s) => sum + (parseInt(s.duration) || 0), 0);
+    const totalSeconds = shifts.reduce((sum, s) => sum + (parseInt(s.duration, 10) || 0), 0);
     const shiftCount = shifts.length;
 
     let breakdownText = '';
@@ -587,7 +587,7 @@ async function buildDutyTimePayload(client, interaction, shiftType) {
         const grouped = {};
         for (const s of shifts) {
             const t = s.type || 'Staff';
-            grouped[t] = (grouped[t] || 0) + (parseInt(s.duration) || 0);
+            grouped[t] = (grouped[t] || 0) + (parseInt(s.duration, 10) || 0);
         }
         breakdownText = `\n\n**${localize('staff-management-system', 'duty-breakdown')}:**\n` + Object.entries(grouped)
             .sort((a, b) => b[1] - a[1])
@@ -614,7 +614,7 @@ async function buildDutyTimePayload(client, interaction, shiftType) {
             if (shiftType !== 'All') recentWhere.type = shiftType;
 
             const recentShifts = await Shift.findAll({ where: recentWhere });
-            const recentSeconds = recentShifts.reduce((sum, s) => sum + (parseInt(s.duration) || 0), 0);
+            const recentSeconds = recentShifts.reduce((sum, s) => sum + (parseInt(s.duration, 10) || 0), 0);
             const requiredSeconds = quota.hours * 3600;
             const metQuota = recentSeconds >= requiredSeconds;
             quotaText = localize('staff-management-system', 'duty-quota-str', {
@@ -691,7 +691,7 @@ async function buildLeaderboardPayload(client, page = 1, shiftType) {
     const lines = [];
     for (let i = 0; i < paginated.length; i++) {
         const entry = paginated[i];
-        const dur = formatDuration(parseInt(entry.dataValues.totalDuration));
+        const dur = formatDuration(parseInt(entry.dataValues.totalDuration, 10));
         lines.push(`${offset + i + 1}. **<@${entry.userId}>** • ${dur}`);
     }
 
@@ -844,7 +844,7 @@ async function buildDutyAdminPayload(client, targetMember, requestingMember, not
         }
     });
     const totalShifts = completedShifts.length;
-    const totalSeconds = completedShifts.reduce((sum, s) => sum + (parseInt(s.duration) || 0), 0);
+    const totalSeconds = completedShifts.reduce((sum, s) => sum + (parseInt(s.duration, 10) || 0), 0);
     const avgSeconds = totalShifts > 0
         ? Math.floor(totalSeconds / totalShifts)
         : 0;
@@ -1200,7 +1200,7 @@ async function handleDutyEndButton(client, interaction) {
 async function handleDutyHistPageButton(client, interaction) {
     const parts = interaction.customId.split('_');
     const userId = parts[2];
-    const page = parseInt(parts[3]);
+    const page = parseInt(parts[3], 10);
     const shiftType = parts[4] || 'Staff';
 
     if (interaction.user.id !== userId) return interaction.followUp({
@@ -1227,7 +1227,7 @@ async function handleDutyHistPageButton(client, interaction) {
 
 async function handleDutyLbPageButton(client, interaction) {
     const parts = interaction.customId.split('_');
-    const page = parseInt(parts[2]);
+    const page = parseInt(parts[2], 10);
     const shiftType = parts[3] || 'Staff';
 
     const payload = await buildLeaderboardPayload(client, page, shiftType);

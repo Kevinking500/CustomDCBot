@@ -125,7 +125,7 @@ function isExpired(entry, nowMs = Date.now()) {
 
 function parseJsonSafe(raw) {
     if (!raw) return null;
-    try { return JSON.parse(raw); } catch (e) { return null; }
+    try { return JSON.parse(raw); } catch { return null; }
 }
 
 async function readMetaJson(client, key) {
@@ -623,7 +623,7 @@ async function checkAndRecordAntiRaid(client, opts) {
 
         const rules = getAntiRaidRules(client).filter(r => r && r.enabled !== false && (r.action === action || r.action === ALL_ACTIONS));
         const EventModel = getEventModel(client);
-        let triggered = [];
+        const triggered = [];
         const evidenceMap = new Map();
 
         if (rules.length > 0 && EventModel?.findAll) {
