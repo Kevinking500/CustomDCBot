@@ -33,10 +33,18 @@ const {
     formatDuration,
     buildPaginationRow,
     checkStaffPermissions,
-    chunkFieldLines
+    chunkFieldLines,
+    fetchMember,
+    fetchChannel,
+    fetchUser,
+    logWarn,
+    logError,
+    prepareEmbedTemplate,
+    getConfirmModalStrings
 } = require('./localHelpers');
 const { localize } = require('../../../src/functions/localize');
 const { isFeatureDisabled } = require('./healthCheck');
+const { checkAndRecordAntiRaid } = require('./antiRaid');
 
 const BOARD_DEBOUNCE_MS = 10000;
 const WIPE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -294,10 +302,10 @@ async function logShiftChange(client, action, data) {
 
     const guild = client.guilds.cache.get(client.guildID);
     if (!guild) return;
-    const channel = await guild.channels.fetch(channelId).catch(() => null);
+    const channel = await fetchChannel(guild, channelId);
     if (!channel) return;
 
-    const targetUserObj = data.targetUser || await client.users.fetch(data.userId).catch(() => null);
+    const targetUserObj = data.targetUser || await fetchUser(client, data.userId);
     const mention = targetUserObj ? targetUserObj.toString() : `<@${data.userId}>`;
     const username = targetUserObj ? targetUserObj.username : data.userId;
 
@@ -393,8 +401,18 @@ async function buildDutyManagePayload(client, userId, shiftType, endedShift = nu
     const Profile = client.models['staff-management-system']['StaffProfile'];
     const Shift = client.models['staff-management-system']['StaffShift'];
 
-    const user = await client.users.fetch(userId).catch(() => null);
-    const profile = await Profile.findByPk(userId);
+    const [user, profile, completedShifts] = await Promise.all([
+        fetchUser(client, userId),
+        Profile.findByPk(userId),
+        Shift.findAll({
+            where: {
+                userId,
+                type: shiftType,
+                endTime: {[Op.not]: null},
+                duration: {[Op.not]: null}
+            }
+        })
+    ]);
 
     const onDuty = profile?.onDuty || false;
     const onBreak = profile?.onBreak || false;
@@ -408,14 +426,6 @@ async function buildDutyManagePayload(client, userId, shiftType, endedShift = nu
         statusColor = 'Red';
     }
 
-    const completedShifts = await Shift.findAll({
-        where: {
-            userId,
-            type: shiftType,
-            endTime: {[Op.not]: null},
-            duration: {[Op.not]: null}
-        }
-    });
     const totalShifts = completedShifts.length;
     const totalSeconds = completedShifts.reduce((sum, s) => sum + (parseInt(s.duration) || 0), 0);
     const avgSeconds = totalShifts > 0
@@ -452,7 +462,7 @@ async function buildDutyManagePayload(client, userId, shiftType, endedShift = nu
 
         if (config.enableQuotas) {
             const guild = client.guilds?.cache?.get?.(client.guildID);
-            const member = guild?.members?.fetch ? await guild.members.fetch(userId).catch(() => null) : null;
+            const member = await fetchMember(guild, userId);
             const quota = member ? getQuotaForMember(member, config) : null;
             if (quota) {
                 const timeframe = config.quotaTimeframe || 'Weekly';
@@ -586,7 +596,7 @@ async function buildDutyTimePayload(client, interaction, shiftType) {
     }
 
     let quotaText = '';
-    const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+    const member = await fetchMember(interaction.guild, user.id);
     if (member) {
         const quota = getQuotaForMember(member, config);
         if (quota) {
@@ -1006,7 +1016,7 @@ async function handleDutyStartButton(client, interaction) {
     });
 
     if (config.onDutyRole) {
-        const member = await interaction.guild.members.fetch(userId).catch(() => null);
+        const member = await fetchMember(interaction.guild, userId);
         if (member) await member.roles.add(config.onDutyRole).catch(e => logRoleError(client, 'add', userId, e));
     }
 
@@ -1231,7 +1241,6 @@ async function handleDutyAdminForceEnd(client, interaction) {
     if (permCheck) return permCheck;
 
     const targetUserId = interaction.customId.split('_')[2];
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'DUTY_ADMIN_ADJUST',
@@ -1244,11 +1253,10 @@ async function handleDutyAdminForceEnd(client, interaction) {
 
     const Profile = client.models['staff-management-system']['StaffProfile'];
     const Shift = client.models['staff-management-system']['StaffShift'];
-    const profile = await Profile.findByPk(targetUserId);
-
-    const activeShifts = await Shift.findAll({
-        where: { userId: targetUserId, endTime: null }
-    });
+    const [profile, activeShifts] = await Promise.all([
+        Profile.findByPk(targetUserId),
+        Shift.findAll({ where: { userId: targetUserId, endTime: null } })
+    ]);
     for (const activeShift of activeShifts) {
         await finalizeActiveShift(client, activeShift, profile, {
             endReason: 'FORCE_END',
@@ -1261,7 +1269,7 @@ async function handleDutyAdminForceEnd(client, interaction) {
         await Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { userId: targetUserId } });
     }
 
-    const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
+    const targetMember = await fetchMember(interaction.guild, targetUserId);
     if (!targetMember) {
         return interaction.editReply(buildV2NoticePayload(
             'ORANGE',
@@ -1279,7 +1287,6 @@ async function handleDutyAdminVoidActive(client, interaction) {
     if (permCheck) return permCheck;
 
     const targetUserId = interaction.customId.split('_')[2];
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'DUTY_ADMIN_ADJUST',
@@ -1304,19 +1311,15 @@ async function handleDutyAdminVoidActive(client, interaction) {
     const shiftForLog = activeShifts.length > 0 ? activeShifts[0] : null;
     for (const activeShift of activeShifts) {
         if (activeShift.id) cancelShiftTimers(activeShift.id);
-        await activeShift.destroy();
     }
+    await Promise.all([
+        ...activeShifts.map(s => s.destroy()),
+        Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { userId: targetUserId } })
+    ]);
 
-    await Profile.update({
-        onDuty: false,
-        onBreak: false,
-        breakStartTime: null
-    }, {
-        where: { userId: targetUserId }
-    });
-    if (config.onDutyRole) {
-        const member = await interaction.guild.members.fetch(targetUserId).catch(() => null);
-        if (member) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', targetUserId, e));
+    const targetMember = await fetchMember(interaction.guild, targetUserId);
+    if (config.onDutyRole && targetMember) {
+        await targetMember.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', targetUserId, e));
     }
 
     client.logger?.info?.(localize('staff-management-system', 'log-void-active', {
@@ -1336,7 +1339,6 @@ async function handleDutyAdminVoidActive(client, interaction) {
 
     scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
 
-    const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
     if (!targetMember) {
         return interaction.editReply(buildV2NoticePayload(
             'ORANGE',
@@ -1353,31 +1355,8 @@ async function handleDutyAdminVoidAll(client, interaction) {
     const permCheck = checkDutyAdminPermission(client, interaction);
     if (permCheck) return permCheck;
 
-    let confirmPhrase = localize('staff-management-system', 'del-conf-phrase');
-    if (confirmPhrase.length > 100) {
-        confirmPhrase = localize('staff-management-system', 'fallback-conf-phrase');
-    }
-    let delModalLabel = localize('staff-management-system', 'mod-del-lbl');
-    if (delModalLabel.length > 45) {
-        delModalLabel = localize('staff-management-system', 'fallback-del-lbl');
-    }
-
     const targetUserId = interaction.customId.split('_')[2];
-    const modal = new ModalBuilder()
-        .setCustomId(`duty-mgmt_admin-voidall-submit_${targetUserId}`)
-        .setTitle(localize('staff-management-system', 'mod-v-all-title'));
-
-    modal.addComponents(
-        new ActionRowBuilder().addComponents(
-            new TextInputBuilder()
-                .setCustomId('confirm')
-                .setLabel(delModalLabel)
-                .setStyle(TextInputStyle.Paragraph)
-                .setPlaceholder(confirmPhrase)
-                .setRequired(true)
-        )
-    );
-    return interaction.showModal(modal);
+    return interaction.showModal(buildPhraseModal(`duty-mgmt_admin-voidall-submit_${targetUserId}`, 'mod-v-all-title'));
 }
 
 async function handleDutyAdminVoidAllSubmit(client, interaction) {
@@ -1385,19 +1364,13 @@ async function handleDutyAdminVoidAllSubmit(client, interaction) {
     if (permCheck) return permCheck;
 
     const targetUserId = interaction.customId.split('_')[2];
-    let confirmPhrase = localize('staff-management-system', 'del-conf-phrase');
-    if (confirmPhrase.length > 100) {
-        confirmPhrase = localize('staff-management-system', 'fallback-conf-phrase');
-    }
-
-    if (interaction.fields.getTextInputValue('confirm').trim() !== confirmPhrase) {
+    if (!isValidConfirmPhrase(interaction.fields.getTextInputValue('confirm'))) {
         return interaction.reply({
             content: localize('staff-management-system', 'err-conf-fail'),
             flags: MessageFlags.Ephemeral
         });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'DUTY_ADMIN_ADJUST',
@@ -1417,19 +1390,13 @@ async function handleDutyAdminVoidAllSubmit(client, interaction) {
         if (s.id) cancelShiftTimers(s.id);
     }
 
-    await Shift.destroy({
-        where: {userId: targetUserId}
-    });
-    await Profile.update({
-        onDuty: false,
-        onBreak: false,
-        breakStartTime: null
-    }, {
-        where: {userId: targetUserId}
-    });
+    await Promise.all([
+        Shift.destroy({ where: { userId: targetUserId } }),
+        Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { userId: targetUserId } })
+    ]);
 
     if (config.onDutyRole) {
-        const member = await interaction.guild.members.fetch(targetUserId).catch(() => null);
+        const member = await fetchMember(interaction.guild, targetUserId);
         if (member) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', targetUserId, e));
     }
 
@@ -1516,7 +1483,6 @@ async function handleDutyAdminAddTimeSubmit(client, interaction) {
         });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'DUTY_ADMIN_ADJUST',
@@ -1550,7 +1516,7 @@ async function handleDutyAdminAddTimeSubmit(client, interaction) {
         target: targetUserId
     }));
 
-    const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
+    const targetMember = await fetchMember(interaction.guild, targetUserId);
     if (!targetMember) {
         return interaction.reply({
             content: localize('staff-management-system', 'duty-admin-target-left'),
@@ -1736,13 +1702,15 @@ async function finalizeActiveShift(client, activeShift, profile = null, opts = {
 
     const minShiftMinutes = Number(config.minShiftDuration) || 0;
     if (enforceMinDuration && minShiftMinutes > 0 && durationSeconds < minShiftMinutes * 60) {
-        await activeShift.destroy();
-        await Profile.update(
-            { onDuty: false, onBreak: false, breakStartTime: null },
-            { where: { userId: activeShift.userId } }
-        );
+        await Promise.all([
+            activeShift.destroy(),
+            Profile.update(
+                { onDuty: false, onBreak: false, breakStartTime: null },
+                { where: { userId: activeShift.userId } }
+            )
+        ]);
         if (config.onDutyRole && guild) {
-            const member = await guild.members.fetch(activeShift.userId).catch(() => null);
+            const member = await fetchMember(guild, activeShift.userId);
             if (member) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', activeShift.userId, e));
         }
         scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
@@ -1750,74 +1718,76 @@ async function finalizeActiveShift(client, activeShift, profile = null, opts = {
     }
 
     if (!countTowardTime) {
-        await activeShift.destroy();
-        await Profile.update(
-            { onDuty: false, onBreak: false, breakStartTime: null },
-            { where: { userId: activeShift.userId } }
-        );
-        let member = null;
-        if (guild) {
-            member = await guild.members.fetch(activeShift.userId).catch(() => null);
-            if (member && config.onDutyRole) {
-                await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', activeShift.userId, e));
+        const [, , member] = await Promise.all([
+            activeShift.destroy(),
+            Profile.update(
+                { onDuty: false, onBreak: false, breakStartTime: null },
+                { where: { userId: activeShift.userId } }
+            ),
+            fetchMember(guild, activeShift.userId)
+        ]);
+        const sideTasks = [
+            logShiftChange(client, 'void', {
+                userId: activeShift.userId,
+                targetUser: opts.targetUser || member?.user,
+                shiftType: activeShift.type || 'Staff',
+                startTime: activeShift.startTime,
+                breakCount: activeShift.breakCount || 0,
+                executorId: opts.executorId || client.user?.id || activeShift.userId
+            })
+        ];
+        if (member) {
+            if (config.onDutyRole) {
+                sideTasks.push(member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', activeShift.userId, e)));
+            }
+            if (member.user) {
+                sideTasks.push(member.user.send({
+                    content: localize('staff-management-system', 'dm-auto-end-discarded', {
+                        type: activeShift.type || 'Staff',
+                        reason: formatEndReasonLabel(endReason)
+                    })
+                }).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-duty-dm-fail', {
+                    user: member.user.tag || activeShift.userId,
+                    error: e.message
+                }))));
             }
         }
-        if (member?.user) {
-            await member.user.send({
-                content: localize('staff-management-system', 'dm-auto-end-discarded', {
-                    type: activeShift.type || 'Staff',
-                    reason: formatEndReasonLabel(endReason)
-                })
-            }).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-duty-dm-fail', {
-                user: member.user.tag || activeShift.userId,
-                error: e.message
-            })));
-        }
-        await logShiftChange(client, 'void', {
-            userId: activeShift.userId,
-            targetUser: opts.targetUser || member?.user,
-            shiftType: activeShift.type || 'Staff',
-            startTime: activeShift.startTime,
-            breakCount: activeShift.breakCount || 0,
-            executorId: opts.executorId || client.user?.id || activeShift.userId
-        });
+        await Promise.all(sideTasks);
         scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
         return { discarded: true, countTowardTime: false, shift: null, durationSeconds };
     }
 
-    await activeShift.update({
-        endTime: now,
-        duration: durationSeconds,
-        endReason
-    });
+    const [, , member] = await Promise.all([
+        activeShift.update({ endTime: now, duration: durationSeconds, endReason }),
+        Profile.update(
+            { onDuty: false, onBreak: false, breakStartTime: null },
+            { where: { userId: activeShift.userId } }
+        ),
+        fetchMember(guild, activeShift.userId)
+    ]);
     activeShift.endTime = now;
     activeShift.duration = durationSeconds;
     activeShift.endReason = endReason;
 
-    await Profile.update(
-        { onDuty: false, onBreak: false, breakStartTime: null },
-        { where: { userId: activeShift.userId } }
-    );
-
-    let member = null;
-    if (guild) {
-        member = await guild.members.fetch(activeShift.userId).catch(() => null);
-        if (member) {
-            if (config.onDutyRole) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', activeShift.userId, e));
-            await sendShiftEndDm(client, member, activeShift);
+    const sideTasks = [
+        logShiftChange(client, 'end', {
+            userId: activeShift.userId,
+            targetUser: opts.targetUser || member?.user,
+            shiftType: activeShift.type || 'Staff',
+            startTime: activeShift.startTime,
+            endTime: now,
+            breakCount: activeShift.breakCount || 0,
+            durationSeconds,
+            executorId: opts.executorId || null
+        })
+    ];
+    if (member) {
+        if (config.onDutyRole) {
+            sideTasks.push(member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', activeShift.userId, e)));
         }
+        sideTasks.push(sendShiftEndDm(client, member, activeShift));
     }
-
-    await logShiftChange(client, 'end', {
-        userId: activeShift.userId,
-        targetUser: opts.targetUser || member?.user,
-        shiftType: activeShift.type || 'Staff',
-        startTime: activeShift.startTime,
-        endTime: now,
-        breakCount: activeShift.breakCount || 0,
-        durationSeconds,
-        executorId: opts.executorId || null
-    });
+    await Promise.all(sideTasks);
 
     scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
     scheduleLiveBoardUpdate(client, 'DUTY_LEADERBOARD');
@@ -1831,8 +1801,10 @@ async function sendAutoEndCheckinDm(client, shift, autoEndAt) {
     const fresh = await Shift.findByPk(shift.id);
     if (!fresh || fresh.endTime || fresh.autoEndCheckSent) return;
 
-    await fresh.update({ autoEndCheckSent: true });
-    const user = await client.users.fetch(fresh.userId).catch(() => null);
+    const [, user] = await Promise.all([
+        fresh.update({ autoEndCheckSent: true }),
+        fetchUser(client, fresh.userId)
+    ]);
     if (!user) return;
 
     const embed = applyFooter(client, new EmbedBuilder()
@@ -1907,19 +1879,13 @@ function scheduleShiftTimers(client, shift, anchorTime = null) {
     if (!shift.autoEndCheckSent) {
         const checkInAt = new Date(autoEndAt.getTime() - 15 * 60 * 1000);
         if (checkInAt.getTime() <= nowMs) {
-            sendAutoEndCheckinDm(client, shift, autoEndAt).catch(e => client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-                context: `auto-end check-in DM for shift ${shift.id}`,
-                error: e.message
-            })));
+            sendAutoEndCheckinDm(client, shift, autoEndAt).catch(e => logError(client, `auto-end check-in DM for shift ${shift.id}`, e));
         } else {
             schedule.scheduleJob(getShiftJobName('checkin', shift.id), checkInAt, async () => {
                 try {
                     await sendAutoEndCheckinDm(client, shift, autoEndAt);
                 } catch (e) {
-                    client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-                        context: `auto-end check-in DM for shift ${shift.id}`,
-                        error: e.message
-                    }));
+                    logError(client, `auto-end check-in DM for shift ${shift.id}`, e);
                 }
             });
         }
@@ -1948,29 +1914,32 @@ async function handleBreakLimitReached(client, shiftId) {
     if (profile.breakStartTime) {
         await applyBreakElapsedToShift(shift, profile.breakStartTime, now);
     }
-    await Profile.update({ onBreak: false, breakStartTime: null }, { where: { userId: shift.userId } });
+    const [, user] = await Promise.all([
+        Profile.update({ onBreak: false, breakStartTime: null }, { where: { userId: shift.userId } }),
+        fetchUser(client, shift.userId)
+    ]);
 
     const elapsedSeconds = computeNetWorkedSeconds(shift, { ...profile, onBreak: false, breakStartTime: null }, now);
-    const user = await client.users.fetch(shift.userId).catch(() => null);
-    if (user) {
-        await user.send({
-            content: localize('staff-management-system', 'dm-brk-auto-resume', {
-                type: shift.type || 'Staff'
-            })
-        }).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-duty-dm-fail', {
-            user: user.tag || shift.userId,
-            error: e.message
-        })));
-    }
-
-    await logShiftChange(client, 'resume', {
-        userId: shift.userId,
-        targetUser: user,
-        shiftType: shift.type || 'Staff',
-        startTime: shift.startTime,
-        breakCount: shift.breakCount || 0,
-        elapsedSeconds
-    });
+    await Promise.all([
+        user
+            ? user.send({
+                content: localize('staff-management-system', 'dm-brk-auto-resume', {
+                    type: shift.type || 'Staff'
+                })
+            }).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-duty-dm-fail', {
+                user: user.tag || shift.userId,
+                error: e.message
+            })))
+            : Promise.resolve(),
+        logShiftChange(client, 'resume', {
+            userId: shift.userId,
+            targetUser: user,
+            shiftType: shift.type || 'Staff',
+            startTime: shift.startTime,
+            breakCount: shift.breakCount || 0,
+            elapsedSeconds
+        })
+    ]);
 
     scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
 }
@@ -1997,12 +1966,7 @@ function scheduleBreakTimers(client, shift, breakStartTime) {
     const nowMs = Date.now();
 
     if (endBreakAt.getTime() <= nowMs) {
-        handleBreakLimitReached(client, shift.id).catch(e => {
-            client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-                context: `break limit handling for shift ${shift.id}`,
-                error: e.message
-            }));
-        });
+        handleBreakLimitReached(client, shift.id).catch(e => logError(client, `break limit handling for shift ${shift.id}`, e));
         return;
     }
 
@@ -2010,10 +1974,7 @@ function scheduleBreakTimers(client, shift, breakStartTime) {
         try {
             await handleBreakLimitReached(client, shift.id);
         } catch (e) {
-            client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-                context: `break limit handling for shift ${shift.id}`,
-                error: e.message
-            }));
+            logError(client, `break limit handling for shift ${shift.id}`, e);
         }
     });
 
@@ -2030,7 +1991,7 @@ function scheduleBreakTimers(client, shift, breakStartTime) {
                     const prof = await Profile.findByPk(fresh.userId);
                     if (!prof?.onDuty || !prof?.onBreak) return;
 
-                    const user = await client.users.fetch(fresh.userId).catch(() => null);
+                    const user = await fetchUser(client, fresh.userId);
                     if (!user) return;
                     const actionLabel = config.maxBreakAction === 'Auto-end shift'
                         ? localize('staff-management-system', 'duty-brk-act-end')
@@ -2045,10 +2006,7 @@ function scheduleBreakTimers(client, shift, breakStartTime) {
                         error: e.message
                     })));
                 } catch (e) {
-                    client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                        context: `break warning DM for shift ${shift.id}`,
-                        error: e.message
-                    }));
+                    logWarn(client, `break warning DM for shift ${shift.id}`, e);
                 }
             });
         }
@@ -2224,7 +2182,7 @@ async function handleShiftEosReportButton(client, interaction, shiftIdRaw) {
     const config = getConfig(client, 'shifts') || {};
     if (config.enableQuotas) {
         const guild = interaction.guild || client.guilds?.cache?.get?.(client.guildID) || null;
-        const member = guild ? await guild.members.fetch(shift.userId).catch(() => null) : null;
+        const member = await fetchMember(guild, shift.userId);
         const quota = member ? getQuotaForMember(member, config) : null;
         if (quota) {
             const timeframe = config.quotaTimeframe || 'Weekly';
@@ -2333,7 +2291,6 @@ async function handleDutyAdminRemoveTimeSubmit(client, interaction) {
         });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'DUTY_ADMIN_ADJUST',
@@ -2392,7 +2349,7 @@ async function handleDutyAdminRemoveTimeSubmit(client, interaction) {
         target: targetUserId
     }));
 
-    const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
+    const targetMember = await fetchMember(interaction.guild, targetUserId);
     if (!targetMember) {
         return interaction.reply({
             content: localize('staff-management-system', 'duty-admin-target-left'),
@@ -2414,8 +2371,8 @@ async function upsertProtectedBoardMessage(client, boardType, channelId, msgOpts
 
     const guild = client.guilds?.cache?.get?.(client.guildID);
     const channel = guild
-        ? await guild.channels.fetch(channelId).catch(() => null)
-        : await client.channels?.fetch?.(channelId).catch(() => null);
+        ? await fetchChannel(guild, channelId)
+        : (client.channels?.cache?.get?.(channelId) || await client.channels?.fetch?.(channelId).catch(() => null));
     if (!channel) return;
 
     const [record] = await StatusListMessage.findOrCreate({
@@ -2590,9 +2547,7 @@ async function updateLiveDutyPanel(client) {
     let activeList = sections.join('\n\n') || localize('staff-management-system', 'info-no-act-sh');
     if (activeList.length > 3200) activeList = `${activeList.slice(0, 3190)}\n...`;
 
-    const template = config.dutyPanelMessage;
-    if (template && template.embeds && !template._schema) template._schema = 'v3';
-    const msgOpts = (await embedTypeV2(template, {
+    const msgOpts = (await embedTypeV2(prepareEmbedTemplate(config.dutyPanelMessage), {
         '%active-list%': activeList,
         '%total-on-duty%': String(activeShifts.length),
         '%total-on-break%': String(totalOnBreak),
@@ -2608,15 +2563,15 @@ async function updateLiveDutyPanel(client) {
 const DUTY_PANEL_CRON_JOB = 'staff-mgmt-duty-panel-cron';
 
 async function initDutyLiveBoards(client) {
-    try {
-        await updateLiveLeaderboard(client);
-    } catch (e) {
-        client.logger?.error?.(`[Staff Management] Failed to update live leaderboard: ${e.message}`);
+    const [lbRes, panelRes] = await Promise.allSettled([
+        updateLiveLeaderboard(client),
+        updateLiveDutyPanel(client)
+    ]);
+    if (lbRes.status === 'rejected') {
+        client.logger?.error?.(`[Staff Management] Failed to update live leaderboard: ${lbRes.reason?.message || lbRes.reason}`);
     }
-    try {
-        await updateLiveDutyPanel(client);
-    } catch (e) {
-        client.logger?.error?.(`[Staff Management] Failed to update live duty panel: ${e.message}`);
+    if (panelRes.status === 'rejected') {
+        client.logger?.error?.(`[Staff Management] Failed to update live duty panel: ${panelRes.reason?.message || panelRes.reason}`);
     }
 
     const existing = schedule.scheduledJobs[DUTY_PANEL_CRON_JOB];
@@ -2645,24 +2600,26 @@ async function startShiftForUser(client, interaction, shiftType) {
     }
 
     const startTime = new Date();
-    const createdShift = await Shift.create({
-        userId,
-        startTime,
-        type: shiftType,
-        breaks: '[]',
-        totalBreakSeconds: 0,
-        autoEndCheckSent: false
-    });
-    await Profile.upsert({
-        userId,
-        onDuty: true,
-        onBreak: false,
-        breakStartTime: null,
-        lastClockIn: startTime
-    });
+    const [createdShift] = await Promise.all([
+        Shift.create({
+            userId,
+            startTime,
+            type: shiftType,
+            breaks: '[]',
+            totalBreakSeconds: 0,
+            autoEndCheckSent: false
+        }),
+        Profile.upsert({
+            userId,
+            onDuty: true,
+            onBreak: false,
+            breakStartTime: null,
+            lastClockIn: startTime
+        })
+    ]);
 
     if (config.onDutyRole && interaction.guild) {
-        const member = await interaction.guild.members.fetch(userId).catch(() => null);
+        const member = await fetchMember(interaction.guild, userId);
         if (member) await member.roles.add(config.onDutyRole).catch(e => logRoleError(client, 'add', userId, e));
     }
 
@@ -3078,7 +3035,6 @@ async function handleServerForceOffExecute(client, interaction) {
     const permCheck = checkServerPanelPermission(client, interaction);
     if (permCheck) return permCheck;
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'DUTY_SERVER_ACTION',
@@ -3097,14 +3053,12 @@ async function handleServerForceOffExecute(client, interaction) {
         : [];
     const profileMap = new Map(profiles.map(p => [p.userId, p]));
 
-    for (const shift of activeShifts) {
-        await finalizeActiveShift(client, shift, profileMap.get(shift.userId), {
-            endReason: 'FORCE_END',
-            enforceMinDuration: false,
-            guild: interaction.guild,
-            executorId: interaction.user.id
-        });
-    }
+    await Promise.allSettled(activeShifts.map(shift => finalizeActiveShift(client, shift, profileMap.get(shift.userId), {
+        endReason: 'FORCE_END',
+        enforceMinDuration: false,
+        guild: interaction.guild,
+        executorId: interaction.user.id
+    })));
 
     await Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { onDuty: true } });
 
@@ -3187,7 +3141,6 @@ async function handleServerTransferExecute(client, interaction) {
         return interaction.editReply(payload);
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'DUTY_SERVER_ACTION',
@@ -3246,10 +3199,7 @@ async function handleServerTransferExecute(client, interaction) {
 }
 
 function buildPhraseModal(customId, titleKey) {
-    let confirmPhrase = localize('staff-management-system', 'del-conf-phrase');
-    if (confirmPhrase.length > 100) confirmPhrase = localize('staff-management-system', 'fallback-conf-phrase');
-    let label = localize('staff-management-system', 'mod-del-lbl');
-    if (label.length > 45) label = localize('staff-management-system', 'fallback-del-lbl');
+    const { phrase: confirmPhrase, label } = getConfirmModalStrings();
 
     const modal = new ModalBuilder()
         .setCustomId(customId)
@@ -3268,9 +3218,7 @@ function buildPhraseModal(customId, titleKey) {
 }
 
 function isValidConfirmPhrase(input) {
-    let confirmPhrase = localize('staff-management-system', 'del-conf-phrase');
-    if (confirmPhrase.length > 100) confirmPhrase = localize('staff-management-system', 'fallback-conf-phrase');
-    return String(input || '').trim() === confirmPhrase;
+    return String(input || '').trim() === getConfirmModalStrings().phrase;
 }
 
 async function handleServerVoidAllModal(client, interaction) {
@@ -3288,7 +3236,6 @@ async function handleServerVoidAllSubmit(client, interaction) {
         return interaction.reply({ content: localize('staff-management-system', 'err-conf-fail'), flags: MessageFlags.Ephemeral });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'DUTY_SERVER_ACTION',
@@ -3308,14 +3255,16 @@ async function handleServerVoidAllSubmit(client, interaction) {
     for (const s of activeShifts) {
         if (s.id) cancelShiftTimers(s.id);
     }
-    await Shift.destroy({ where: { endTime: null } });
-    await Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { onDuty: true } });
+    await Promise.all([
+        Shift.destroy({ where: { endTime: null } }),
+        Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { onDuty: true } })
+    ]);
 
-    if (config.onDutyRole && interaction.guild) {
-        for (const uid of affectedUserIds) {
-            const member = await interaction.guild.members.fetch(uid).catch(() => null);
+    if (config.onDutyRole && interaction.guild && affectedUserIds.length > 0) {
+        await Promise.allSettled(affectedUserIds.map(async uid => {
+            const member = await fetchMember(interaction.guild, uid);
             if (member) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', uid, e));
-        }
+        }));
     }
 
     scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
@@ -3447,7 +3396,6 @@ async function handleServerWipeSubmit(client, interaction) {
         });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'DUTY_SERVER_ACTION',
@@ -3470,38 +3418,39 @@ async function handleServerWipeSubmit(client, interaction) {
     const { entries, fileName, buffer, iterableMembers } = await buildDutyBackupData(client, guild);
 
     const nowMs = Date.now();
-    await setDutyMeta(client, 'lastBackup', JSON.stringify({
-        createdAt: nowMs,
-        expiresAt: nowMs + BACKUP_TTL_MS,
-        wipedBy: interaction.user.id,
-        entries
-    }));
-    await setDutyMeta(client, 'lastServerWipeAt', nowMs);
+    await Promise.all([
+        setDutyMeta(client, 'lastBackup', JSON.stringify({
+            createdAt: nowMs,
+            expiresAt: nowMs + BACKUP_TTL_MS,
+            wipedBy: interaction.user.id,
+            entries
+        })),
+        setDutyMeta(client, 'lastServerWipeAt', nowMs)
+    ]);
 
     const admins = iterableMembers.filter(m =>
         m?.user && !m.user.bot && m.permissions?.has?.('Administrator')
     );
 
-    let dmCount = 0;
-    for (const adminMember of admins) {
+    const dmText = localize('staff-management-system', 'dm-srv-wipe-admin', {
+        executor: `<@${interaction.user.id}>`,
+        guild: guild?.name || 'Server',
+        count: entries.length
+    });
+    const dmResults = await Promise.allSettled(admins.map(async adminMember => {
         try {
             const adminAttachment = new AttachmentBuilder(buffer, { name: fileName });
-            await adminMember.user.send({
-                content: localize('staff-management-system', 'dm-srv-wipe-admin', {
-                    executor: `<@${interaction.user.id}>`,
-                    guild: guild?.name || 'Server',
-                    count: entries.length
-                }),
-                files: [adminAttachment]
-            });
-            dmCount++;
+            await adminMember.user.send({ content: dmText, files: [adminAttachment] });
+            return true;
         } catch (e) {
             client.logger?.warn?.(localize('staff-management-system', 'log-duty-dm-fail', {
                 user: adminMember.user.tag || adminMember.user.id,
                 error: e.message
             }));
+            return false;
         }
-    }
+    }));
+    const dmCount = dmResults.filter(r => r.status === 'fulfilled' && r.value).length;
 
     const activeShifts = await Shift.findAll({ where: { endTime: null } });
     const onDutyUserIds = [...new Set(activeShifts.map(s => s.userId))];
@@ -3509,14 +3458,16 @@ async function handleServerWipeSubmit(client, interaction) {
         if (s.id) cancelShiftTimers(s.id);
     }
 
-    await Shift.destroy({ where: {} });
-    await Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { onDuty: true } });
+    await Promise.all([
+        Shift.destroy({ where: {} }),
+        Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { onDuty: true } })
+    ]);
 
-    if (config.onDutyRole && guild) {
-        for (const uid of onDutyUserIds) {
-            const member = await guild.members.fetch(uid).catch(() => null);
+    if (config.onDutyRole && guild && onDutyUserIds.length > 0) {
+        await Promise.allSettled(onDutyUserIds.map(async uid => {
+            const member = await fetchMember(guild, uid);
             if (member) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', uid, e));
-        }
+        }));
     }
 
     scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
@@ -3569,7 +3520,6 @@ async function handleServerRecoverExecute(client, interaction) {
         return interaction.editReply(payload);
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'DUTY_SERVER_ACTION',

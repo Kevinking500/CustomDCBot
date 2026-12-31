@@ -23,8 +23,12 @@ const {
     formatStatusLabel,
     getIsoWeekNumber,
     chunkFieldLines,
-    buildMentionFields
+    buildMentionFields,
+    fetchChannel,
+    fetchUser,
+    logError
 } = require('./localHelpers');
+const { checkAndRecordAntiRaid } = require('./antiRaid');
 
 const DEFAULT_REMINDER_TEMPLATE = {
     _schema: 'v3',
@@ -84,12 +88,8 @@ async function resolveInitiatorName(client, guild, activeCheck) {
     }
     const cachedMember = guild?.members?.cache?.get?.(activeCheck.initiatorId);
     if (cachedMember?.user?.username) return cachedMember.user.username;
-    const cachedUser = client.users?.cache?.get?.(activeCheck.initiatorId);
-    if (cachedUser?.username) return cachedUser.username;
-    if (client.users?.fetch) {
-        const fetched = await client.users.fetch(activeCheck.initiatorId).catch(() => null);
-        if (fetched?.username) return fetched.username;
-    }
+    const user = await fetchUser(client, activeCheck.initiatorId);
+    if (user?.username) return user.username;
     return activeCheck.initiatorId;
 }
 
@@ -282,20 +282,11 @@ async function startActivityCheck(client, interactionOrChannel, isAutomated = fa
 
         await scheduleActivityCheckJobs(client, record);
     } catch (e) {
-        client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-            context: 'starting activity check',
-            error: e.message
-        }));
+        logError(client, 'starting activity check', e);
         if (typeof record?.destroy === 'function') {
-            await record.destroy().catch(err => client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-                context: 'cleaning up failed activity check record',
-                error: err.message
-            })));
+            await record.destroy().catch(err => logError(client, 'cleaning up failed activity check record', err));
         } else if (record?.id && typeof ActivityCheck.destroy === 'function') {
-            await ActivityCheck.destroy({ where: { id: record.id } }).catch(err => client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-                context: 'cleaning up failed activity check record',
-                error: err.message
-            })));
+            await ActivityCheck.destroy({ where: { id: record.id } }).catch(err => logError(client, 'cleaning up failed activity check record', err));
         }
         if (!isAutomated && interactionOrChannel.editReply) {
             await interactionOrChannel.editReply({
@@ -319,8 +310,7 @@ async function sendActivityCheckReminder(client, checkRecord) {
     if (!guild) return;
 
     const targetChannelId = getSafeChannelId(config.reminderChannel) || checkRecord.channelId;
-    const targetChannel = guild.channels.cache.get(targetChannelId)
-        || (guild.channels.fetch ? await guild.channels.fetch(targetChannelId).catch(() => null) : null);
+    const targetChannel = await fetchChannel(guild, targetChannelId);
     if (!targetChannel) return;
 
     if (typeof checkRecord.update === 'function') {
@@ -577,7 +567,6 @@ async function handleActivityCheckStart(client, interaction) {
     if (!canManageChecks(client, interaction.member)) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-no-perm') });
     }
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'ACTIVITY_CHECK_CONTROL',
@@ -790,7 +779,6 @@ async function handleActivityCheckEnd(client, interaction) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-ac-noact') });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'ACTIVITY_CHECK_CONTROL',

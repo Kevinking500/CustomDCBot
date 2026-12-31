@@ -7,7 +7,7 @@
  */
 
 const { PermissionsBitField } = require('discord.js');
-const { getConfig, getSafeChannelId } = require('./localHelpers');
+const { getConfig, getSafeChannelId, fetchChannel } = require('./localHelpers');
 const { localize } = require('../../../src/functions/localize');
 
 const REQUIRED_MODELS = [
@@ -53,7 +53,7 @@ function formatMissingPerms(channel, me, requiredFlags) {
 
 async function checkChannelFeature(client, guild, me, channelId, requiredFlags) {
     if (!channelId) return null;
-    const channel = await guild.channels.fetch(channelId).catch(() => null);
+    const channel = await fetchChannel(guild, channelId);
     if (!channel) return `configured channel (${channelId}) no longer exists`;
     const missing = formatMissingPerms(channel, me, requiredFlags);
     if (missing.length > 0) return `missing permission(s) in #${channel.name || channelId}: ${missing.join(', ')}`;
@@ -102,13 +102,13 @@ async function runStartupSelfCheck(client, guild) {
         }));
     };
 
-    // 1. Database models & lightweight schema probe
+    // 1. Database models & lightweight schema probe (parallel)
     const models = client.models?.['staff-management-system'] || {};
-    for (const modelName of REQUIRED_MODELS) {
+    await Promise.all(REQUIRED_MODELS.map(async modelName => {
         const model = models[modelName];
         if (!model) {
             flagIssue(`db:${modelName}`, `model ${modelName} is not loaded`);
-            continue;
+            return;
         }
         if (typeof model.findOne === 'function') {
             try {
@@ -117,65 +117,63 @@ async function runStartupSelfCheck(client, guild) {
                 flagIssue(`db:${modelName}`, e.message);
             }
         }
-    }
+    }));
 
-    // 2. Critical guild channel & role checks for enabled persistent features
+    // 2. Critical guild channel & role checks for enabled persistent features (parallel)
     if (guild) {
         const me = guild.members?.me || await guild.members?.fetch?.(client.user?.id).catch(() => null);
         const shiftsCfg = getConfig(client, 'shifts') || {};
         const statusCfg = getConfig(client, 'status') || {};
         const acCfg = getConfig(client, 'activity-checks') || {};
         const infCfg = getConfig(client, 'infractions') || {};
+        const arCfg = getConfig(client, 'anti-raid') || {};
+
+        const tasks = [];
+        const queueChannel = (feature, channelId, perms) => {
+            if (!channelId) return;
+            tasks.push(checkChannelFeature(client, guild, me, channelId, perms).then(err => {
+                if (err) flagIssue(feature, err);
+            }));
+        };
+        const queueRole = (feature, roleId) => {
+            if (!roleId) return;
+            tasks.push(checkRoleManageable(guild, me, roleId).then(err => {
+                if (err) flagIssue(feature, err);
+            }));
+        };
 
         if (shiftsCfg.enableShifts) {
-            const panelErr = await checkChannelFeature(client, guild, me, getSafeChannelId(shiftsCfg.dutyPanelChannel), BOARD_PERMS);
-            if (panelErr) flagIssue('dutyPanel', panelErr);
-
+            queueChannel('dutyPanel', getSafeChannelId(shiftsCfg.dutyPanelChannel), BOARD_PERMS);
             if (shiftsCfg.enableLeaderboard) {
-                const lbErr = await checkChannelFeature(client, guild, me, getSafeChannelId(shiftsCfg.leaderboardChannel), BOARD_PERMS);
-                if (lbErr) flagIssue('liveLeaderboard', lbErr);
+                queueChannel('liveLeaderboard', getSafeChannelId(shiftsCfg.leaderboardChannel), BOARD_PERMS);
             }
-
-            if (shiftsCfg.onDutyRole) {
-                const roleErr = await checkRoleManageable(guild, me, shiftsCfg.onDutyRole);
-                if (roleErr) flagIssue('onDutyRole', roleErr);
-            }
+            queueRole('onDutyRole', shiftsCfg.onDutyRole);
         }
 
         if (statusCfg.enableStatusSystem) {
             if (statusCfg.enableLoa) {
-                const loaBoardErr = await checkChannelFeature(client, guild, me, getSafeChannelId(statusCfg.loaBoardChannel), BOARD_PERMS);
-                if (loaBoardErr) flagIssue('loaBoard', loaBoardErr);
-                if (statusCfg.loaRole) {
-                    const roleErr = await checkRoleManageable(guild, me, statusCfg.loaRole);
-                    if (roleErr) flagIssue('loaRole', roleErr);
-                }
+                queueChannel('loaBoard', getSafeChannelId(statusCfg.loaBoardChannel), BOARD_PERMS);
+                queueRole('loaRole', statusCfg.loaRole);
             }
             if (statusCfg.enableRa) {
-                const raBoardErr = await checkChannelFeature(client, guild, me, getSafeChannelId(statusCfg.raBoardChannel), BOARD_PERMS);
-                if (raBoardErr) flagIssue('raBoard', raBoardErr);
-                if (statusCfg.raRole) {
-                    const roleErr = await checkRoleManageable(guild, me, statusCfg.raRole);
-                    if (roleErr) flagIssue('raRole', roleErr);
-                }
+                queueChannel('raBoard', getSafeChannelId(statusCfg.raBoardChannel), BOARD_PERMS);
+                queueRole('raRole', statusCfg.raRole);
             }
         }
 
         if (acCfg.enableActivityChecks) {
-            const acChanErr = await checkChannelFeature(client, guild, me, getSafeChannelId(acCfg.sendingChannel), SEND_PERMS);
-            if (acChanErr) flagIssue('activityChecks', acChanErr);
+            queueChannel('activityChecks', getSafeChannelId(acCfg.sendingChannel), SEND_PERMS);
         }
 
-        if (infCfg.enableInfractions && infCfg.enableSuspensions && infCfg.suspensionRole) {
-            const suspRoleErr = await checkRoleManageable(guild, me, infCfg.suspensionRole);
-            if (suspRoleErr) flagIssue('suspensionRole', suspRoleErr);
+        if (infCfg.enableInfractions && infCfg.enableSuspensions) {
+            queueRole('suspensionRole', infCfg.suspensionRole);
         }
 
-        const arCfg = getConfig(client, 'anti-raid') || {};
-        if (arCfg.enableAntiRaid !== false && getSafeChannelId(arCfg.alertChannel)) {
-            const arChanErr = await checkChannelFeature(client, guild, me, getSafeChannelId(arCfg.alertChannel), SEND_PERMS);
-            if (arChanErr) flagIssue('antiRaidAlerts', arChanErr);
+        if (arCfg.enableAntiRaid !== false) {
+            queueChannel('antiRaidAlerts', getSafeChannelId(arCfg.alertChannel), BOARD_PERMS);
         }
+
+        await Promise.all(tasks);
     }
 
     client.smsDisabledFeatures = disabled;

@@ -259,6 +259,133 @@ function formatFriendlyDiscordError(err, fallbackKey = 'err-internal', permissio
     return localize('staff-management-system', fallbackKey);
 }
 
+// Cache-first Discord lookups to avoid redundant REST round-trips
+async function fetchMember(guild, userId) {
+    if (!guild || !userId) return null;
+    const cached = guild.members?.cache?.get?.(userId);
+    if (cached) return cached;
+    return typeof guild.members?.fetch === 'function'
+        ? guild.members.fetch(userId).catch(() => null)
+        : null;
+}
+
+async function fetchChannel(guild, channelId) {
+    if (!guild || !channelId) return null;
+    const cached = guild.channels?.cache?.get?.(channelId);
+    if (cached) return cached;
+    return typeof guild.channels?.fetch === 'function'
+        ? guild.channels.fetch(channelId).catch(() => null)
+        : null;
+}
+
+async function fetchUser(client, userId) {
+    if (!client || !userId) return null;
+    const cached = client.users?.cache?.get?.(userId);
+    if (cached) return cached;
+    return typeof client.users?.fetch === 'function'
+        ? client.users.fetch(userId).catch(() => null)
+        : null;
+}
+
+const ADMIN_FETCH_TTL_MS = 30 * 1000;
+const adminFetchCache = new WeakMap();
+
+function filterAdminMembers(members) {
+    const list = members && typeof members.values === 'function'
+        ? Array.from(members.values())
+        : [];
+    return list.filter(m => m?.user && !m.user.bot && m.permissions?.has?.('Administrator'));
+}
+
+function getCachedAdminMembers(guild) {
+    return guild?.members?.cache ? filterAdminMembers(guild.members.cache) : [];
+}
+
+// Fetches all guild members once per TTL and shares in-flight requests; returns null on failure
+async function fetchFreshAdminMembers(guild, maxAgeMs = ADMIN_FETCH_TTL_MS) {
+    if (typeof guild?.members?.fetch !== 'function') return null;
+
+    const now = Date.now();
+    const entry = adminFetchCache.get(guild);
+    if (entry?.admins && (now - entry.fetchedAt) < maxAgeMs) {
+        return entry.admins;
+    }
+    if (entry?.promise) {
+        return entry.promise;
+    }
+
+    const promise = guild.members.fetch()
+        .then(fetched => {
+            if (!fetched) return null;
+            const admins = filterAdminMembers(fetched);
+            adminFetchCache.set(guild, { fetchedAt: Date.now(), admins, promise: null });
+            return admins;
+        })
+        .catch(() => null)
+        .finally(() => {
+            const current = adminFetchCache.get(guild);
+            if (current && current.promise === promise) {
+                current.promise = null;
+            }
+        });
+
+    adminFetchCache.set(guild, {
+        fetchedAt: entry?.fetchedAt || 0,
+        admins: entry?.admins || null,
+        promise
+    });
+    return promise;
+}
+
+// Uses cached members when populated; falls back to a full fetch only if cache is empty
+async function getAdminMembers(guild) {
+    if (!guild?.members) return [];
+    const size = guild.members.cache?.size ?? (Array.isArray(guild.members.cache) ? guild.members.cache.length : 0);
+    if (size < 2) {
+        const fresh = await fetchFreshAdminMembers(guild);
+        if (fresh) return fresh;
+    }
+    return getCachedAdminMembers(guild);
+}
+
+function logWarn(client, context, err) {
+    client?.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
+        context,
+        error: err?.message || String(err)
+    }));
+}
+
+function logError(client, context, err) {
+    client?.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
+        context,
+        error: err?.message || String(err)
+    }));
+}
+
+function prepareEmbedTemplate(template) {
+    if (!template) return template;
+    let parsed = template;
+    if (typeof parsed === 'string') {
+        try {
+            parsed = JSON.parse(parsed);
+        } catch (e) {
+            return template;
+        }
+    }
+    if (parsed && typeof parsed === 'object' && parsed.embeds && !parsed._schema) {
+        return { ...parsed, _schema: 'v3' };
+    }
+    return parsed;
+}
+
+function getConfirmModalStrings() {
+    let phrase = localize('staff-management-system', 'del-conf-phrase');
+    if (phrase.length > 100) phrase = localize('staff-management-system', 'fallback-conf-phrase');
+    let label = localize('staff-management-system', 'mod-del-lbl');
+    if (label.length > 45) label = localize('staff-management-system', 'fallback-del-lbl');
+    return { phrase, label };
+}
+
 module.exports = {
     getConfig,
     getSafeChannelId,
@@ -274,5 +401,15 @@ module.exports = {
     formatDuration,
     getIsoWeekNumber,
     chunkFieldLines,
-    buildMentionFields
+    buildMentionFields,
+    fetchMember,
+    fetchChannel,
+    fetchUser,
+    getCachedAdminMembers,
+    fetchFreshAdminMembers,
+    getAdminMembers,
+    logWarn,
+    logError,
+    prepareEmbedTemplate,
+    getConfirmModalStrings
 };

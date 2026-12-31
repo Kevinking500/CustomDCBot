@@ -1,5 +1,5 @@
 /**
- * Anti-raid protection, quarantine, and forensic alert logic for the Staff Management module
+ * Anti-raid protection, quarantine, and forensic alerts for Staff Management
  * @module staff-management-system
  */
 
@@ -18,7 +18,12 @@ const {
     getSafeChannelId,
     applyFooter,
     checkStaffPermissions,
-    chunkFieldLines
+    chunkFieldLines,
+    fetchChannel,
+    getCachedAdminMembers,
+    fetchFreshAdminMembers,
+    logWarn,
+    logError
 } = require('./localHelpers');
 
 const ALL_ACTIONS = 'ALL_SENSITIVE_ACTIONS';
@@ -57,58 +62,48 @@ const ACTION_LABELS = {
     ALL_SENSITIVE_ACTIONS: 'All sensitive actions'
 };
 
-const META_PREFIX_QUARANTINE = 'ar_quarantine:';
-const META_PREFIX_USER_LOCK = 'ar_user_lock:';
-const META_PREFIX_SERVER_LOCK = 'ar_server_lock:';
-const META_PREFIX_RESET_USER = 'ar_reset_user:';
-const META_PREFIX_RESET_SERVER = 'ar_reset_server:';
+const P_QUAR = 'ar_quarantine:';
+const P_ULOCK = 'ar_user_lock:';
+const P_SLOCK = 'ar_server_lock:';
+const P_URST = 'ar_reset_user:';
+const P_SRST = 'ar_reset_server:';
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_TIMELINE_EVENTS = 15;
 
-// Per-guild async queue so concurrent bursts cannot race past rate-limit thresholds
+// Per-guild mutex so concurrent bursts cannot race past rule thresholds
 const guildQueues = new Map();
 let lastPruneAt = 0;
 
 function runSerialized(guildId, fn) {
     const key = guildId || 'global';
-    const prev = guildQueues.get(key) || Promise.resolve();
-    const next = prev.then(fn, fn);
+    const next = (guildQueues.get(key) || Promise.resolve()).then(fn, fn);
     guildQueues.set(key, next.finally(() => {
         if (guildQueues.get(key) === next) guildQueues.delete(key);
     }));
     return next;
 }
 
-function getAntiRaidConfig(client) {
-    return client?.configurations?.['staff-management-system']?.['anti-raid'] || {};
-}
-
-function getAntiRaidRules(client) {
+const getAntiRaidConfig = (client) => client?.configurations?.['staff-management-system']?.['anti-raid'] || {};
+const getAntiRaidRules = (client) => {
     const rules = client?.configurations?.['staff-management-system']?.['anti-raid-rules'];
     return Array.isArray(rules) ? rules : [];
-}
-
-function getActionLabel(action) {
-    return ACTION_LABELS[action] || action || 'Unknown action';
-}
-
-function isHierarchySafeguardEnabled(client) {
-    const arCfg = getAntiRaidConfig(client);
-    if (typeof arCfg.enableHierarchySafeguard === 'boolean') return arCfg.enableHierarchySafeguard;
-    return true;
-}
-
-function isSelfVoidBlocked(client) {
-    const arCfg = getAntiRaidConfig(client);
-    return arCfg.blockSelfVoidInfraction !== false;
-}
+};
+const getActionLabel = (action) => ACTION_LABELS[action] || action || 'Unknown action';
+const isHierarchySafeguardEnabled = (client) => {
+    const val = getAntiRaidConfig(client).enableHierarchySafeguard;
+    return typeof val === 'boolean' ? val : true;
+};
+const isSelfVoidBlocked = (client) => getAntiRaidConfig(client).blockSelfVoidInfraction !== false;
+const getDutyMeta = (client) => client?.models?.['staff-management-system']?.['DutyMeta'];
+const getEventModel = (client) => client?.models?.['staff-management-system']?.['AntiRaidEvent'];
+const encodeActionId = (action) => String(action || '').replace(/_/g, '-');
+const decodeActionId = (token) => String(token || '').replace(/-/g, '_');
 
 function isExemptUser(client, guild, userId) {
     if (!userId) return false;
     if (guild?.ownerId && guild.ownerId === userId) return true;
-    const arCfg = getAntiRaidConfig(client);
-    const exempt = Array.isArray(arCfg.exemptUsers) ? arCfg.exemptUsers : [];
-    return exempt.includes(userId);
+    const exempt = getAntiRaidConfig(client).exemptUsers;
+    return Array.isArray(exempt) && exempt.includes(userId);
 }
 
 function formatUtcSecond(date = new Date()) {
@@ -123,51 +118,45 @@ function formatDurationMinutes(minutes) {
     return `${minutes}m`;
 }
 
-function encodeActionId(action) {
-    return String(action || '').replace(/_/g, '-');
+function isExpired(entry, nowMs = Date.now()) {
+    if (!entry) return true;
+    return entry.expiresAt !== null && entry.expiresAt !== undefined && Number(entry.expiresAt) <= nowMs;
 }
 
-function decodeActionId(token) {
-    return String(token || '').replace(/-/g, '_');
+function parseJsonSafe(raw) {
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (e) { return null; }
 }
 
 async function readMetaJson(client, key) {
-    const DutyMeta = client?.models?.['staff-management-system']?.['DutyMeta'];
-    if (!DutyMeta || typeof DutyMeta.findByPk !== 'function') return null;
+    const DutyMeta = getDutyMeta(client);
+    if (!DutyMeta?.findByPk) return null;
     const row = await DutyMeta.findByPk(key);
-    if (!row?.value) return null;
-    try {
-        return JSON.parse(row.value);
-    } catch (e) {
-        return null;
-    }
+    return parseJsonSafe(row?.value);
+}
+
+// Parallel batch lookup for small key sets (avoids sequential SQLite round-trips)
+async function readMetaJsonBatch(client, keys) {
+    const unique = [...new Set(keys)];
+    const values = await Promise.all(unique.map(k => readMetaJson(client, k)));
+    return unique.map((key, idx) => ({ key, value: values[idx] }));
 }
 
 async function writeMetaJson(client, key, obj) {
-    const DutyMeta = client?.models?.['staff-management-system']?.['DutyMeta'];
-    if (!DutyMeta || typeof DutyMeta.upsert !== 'function') return;
-    await DutyMeta.upsert({ key, value: JSON.stringify(obj) });
+    const DutyMeta = getDutyMeta(client);
+    if (DutyMeta?.upsert) await DutyMeta.upsert({ key, value: JSON.stringify(obj) });
 }
 
 async function deleteMetaKey(client, key) {
-    const DutyMeta = client?.models?.['staff-management-system']?.['DutyMeta'];
+    const DutyMeta = getDutyMeta(client);
     if (!DutyMeta) return;
-    if (typeof DutyMeta.destroy === 'function') {
-        await DutyMeta.destroy({ where: { key } });
-    } else if (typeof DutyMeta.upsert === 'function') {
-        await DutyMeta.upsert({ key, value: null });
-    }
-}
-
-function isExpired(entry, nowMs = Date.now()) {
-    if (!entry) return true;
-    if (entry.expiresAt === null || entry.expiresAt === undefined) return false;
-    return Number(entry.expiresAt) <= nowMs;
+    if (typeof DutyMeta.destroy === 'function') await DutyMeta.destroy({ where: { key } });
+    else if (typeof DutyMeta.upsert === 'function') await DutyMeta.upsert({ key, value: null });
 }
 
 async function getActiveQuarantine(client, userId) {
     if (!userId) return null;
-    const key = `${META_PREFIX_QUARANTINE}${userId}`;
+    const key = `${P_QUAR}${userId}`;
     const entry = await readMetaJson(client, key);
     if (!entry) return null;
     if (isExpired(entry)) {
@@ -177,57 +166,48 @@ async function getActiveQuarantine(client, userId) {
     return entry;
 }
 
-async function setQuarantine(client, userId, entry) {
-    await writeMetaJson(client, `${META_PREFIX_QUARANTINE}${userId}`, entry);
-}
-
-async function clearQuarantine(client, userId) {
-    await deleteMetaKey(client, `${META_PREFIX_QUARANTINE}${userId}`);
-}
+const setQuarantine = (client, userId, entry) => writeMetaJson(client, `${P_QUAR}${userId}`, entry);
+const clearQuarantine = (client, userId) => deleteMetaKey(client, `${P_QUAR}${userId}`);
 
 async function getActiveActionLock(client, userId, action) {
     const candidates = [
-        { scope: 'SERVER', action, key: `${META_PREFIX_SERVER_LOCK}${action}` },
-        { scope: 'SERVER', action: ALL_ACTIONS, key: `${META_PREFIX_SERVER_LOCK}${ALL_ACTIONS}` }
+        { scope: 'SERVER', action, key: `${P_SLOCK}${action}` },
+        { scope: 'SERVER', action: ALL_ACTIONS, key: `${P_SLOCK}${ALL_ACTIONS}` }
     ];
     if (userId) {
         candidates.push(
-            { scope: 'USER', action, key: `${META_PREFIX_USER_LOCK}${userId}:${action}` },
-            { scope: 'USER', action: ALL_ACTIONS, key: `${META_PREFIX_USER_LOCK}${userId}:${ALL_ACTIONS}` }
+            { scope: 'USER', action, key: `${P_ULOCK}${userId}:${action}` },
+            { scope: 'USER', action: ALL_ACTIONS, key: `${P_ULOCK}${userId}:${ALL_ACTIONS}` }
         );
     }
 
+    const entries = await readMetaJsonBatch(client, candidates.map(c => c.key));
+    const entryMap = new Map(entries.map(e => [e.key, e.value]));
+    const nowMs = Date.now();
     let best = null;
+
     for (const c of candidates) {
-        const entry = await readMetaJson(client, c.key);
+        const entry = entryMap.get(c.key);
         if (!entry) continue;
-        if (isExpired(entry)) {
+        if (isExpired(entry, nowMs)) {
             await deleteMetaKey(client, c.key).catch(() => {});
             continue;
         }
-        if (!best) {
-            best = { scope: c.scope, action: c.action, data: entry };
-            continue;
-        }
-        // Prefer indefinite or longer-lasting lock
-        if (entry.expiresAt === null && best.data.expiresAt !== null) {
-            best = { scope: c.scope, action: c.action, data: entry };
-        } else if (best.data.expiresAt !== null && entry.expiresAt !== null && entry.expiresAt > best.data.expiresAt) {
+        if (!best || (entry.expiresAt === null && best.data.expiresAt !== null) ||
+            (best.data.expiresAt !== null && entry.expiresAt !== null && entry.expiresAt > best.data.expiresAt)) {
             best = { scope: c.scope, action: c.action, data: entry };
         }
     }
     return best;
 }
 
-async function setActionLock(client, scope, userId, action, entry) {
-    const key = scope === 'SERVER'
-        ? `${META_PREFIX_SERVER_LOCK}${action}`
-        : `${META_PREFIX_USER_LOCK}${userId}:${action}`;
-    await writeMetaJson(client, key, entry);
+function setActionLock(client, scope, userId, action, entry) {
+    const key = scope === 'SERVER' ? `${P_SLOCK}${action}` : `${P_ULOCK}${userId}:${action}`;
+    return writeMetaJson(client, key, entry);
 }
 
 async function getLatestEventId(client) {
-    const EventModel = client?.models?.['staff-management-system']?.['AntiRaidEvent'];
+    const EventModel = getEventModel(client);
     if (!EventModel) return null;
     if (typeof EventModel.max === 'function') {
         const maxId = await EventModel.max('id').catch(() => null);
@@ -236,56 +216,38 @@ async function getLatestEventId(client) {
     if (typeof EventModel.findAll === 'function') {
         const rows = await EventModel.findAll({ where: { blocked: false } }).catch(() => []);
         if (!Array.isArray(rows) || rows.length === 0) return 0;
-        let maxId = 0;
-        for (const r of rows) {
-            const num = Number(r?.id);
-            if (Number.isFinite(num) && num > maxId) maxId = num;
-        }
-        return maxId;
+        return rows.reduce((max, r) => {
+            const n = Number(r?.id);
+            return Number.isFinite(n) && n > max ? n : max;
+        }, 0);
     }
     return null;
 }
 
+// Saves a non-destructive reset watermark so unlocked counters restart fresh while keeping audit rows
 async function recordCounterReset(client, scope, userId, action) {
-    const resetAt = Date.now();
-    const afterEventId = await getLatestEventId(client);
-    const entry = { resetAt, afterEventId };
-    const normalizedAction = action === 'ALL' ? ALL_ACTIONS : action;
-
-    if (scope === 'SERVER' || scope === 'BOTH') {
-        await writeMetaJson(client, `${META_PREFIX_RESET_SERVER}${normalizedAction}`, entry);
-    }
-    if ((scope === 'USER' || scope === 'BOTH') && userId) {
-        await writeMetaJson(client, `${META_PREFIX_RESET_USER}${userId}:${normalizedAction}`, entry);
-    }
+    const entry = { resetAt: Date.now(), afterEventId: await getLatestEventId(client) };
+    const norm = action === 'ALL' ? ALL_ACTIONS : action;
+    const writes = [];
+    if (scope === 'SERVER' || scope === 'BOTH') writes.push(writeMetaJson(client, `${P_SRST}${norm}`, entry));
+    if ((scope === 'USER' || scope === 'BOTH') && userId) writes.push(writeMetaJson(client, `${P_URST}${userId}:${norm}`, entry));
+    await Promise.all(writes);
 }
 
 async function getEffectiveReset(client, rule, actorId) {
-    const keys = [
-        `${META_PREFIX_RESET_SERVER}${rule.action}`,
-        `${META_PREFIX_RESET_SERVER}${ALL_ACTIONS}`
-    ];
+    const keys = [`${P_SRST}${rule.action}`, `${P_SRST}${ALL_ACTIONS}`];
     if (rule.scope !== 'SERVER' && actorId) {
-        keys.push(
-            `${META_PREFIX_RESET_USER}${actorId}:${rule.action}`,
-            `${META_PREFIX_RESET_USER}${actorId}:${ALL_ACTIONS}`
-        );
+        keys.push(`${P_URST}${actorId}:${rule.action}`, `${P_URST}${actorId}:${ALL_ACTIONS}`);
     }
-
+    const entries = await readMetaJsonBatch(client, keys);
     let best = null;
-    for (const key of keys) {
-        const entry = await readMetaJson(client, key);
+    for (const { value: entry } of entries) {
         if (!entry) continue;
-        if (!best) {
-            best = entry;
-            continue;
-        }
-        const entryId = Number.isFinite(Number(entry.afterEventId)) ? Number(entry.afterEventId) : null;
-        const bestId = Number.isFinite(Number(best.afterEventId)) ? Number(best.afterEventId) : null;
-        if (entryId !== null && bestId !== null) {
-            if (entryId > bestId || (entryId === bestId && (entry.resetAt || 0) > (best.resetAt || 0))) {
-                best = entry;
-            }
+        if (!best) { best = entry; continue; }
+        const eId = Number.isFinite(Number(entry.afterEventId)) ? Number(entry.afterEventId) : null;
+        const bId = Number.isFinite(Number(best.afterEventId)) ? Number(best.afterEventId) : null;
+        if (eId !== null && bId !== null) {
+            if (eId > bId || (eId === bId && (entry.resetAt || 0) > (best.resetAt || 0))) best = entry;
         } else if ((entry.resetAt || 0) > (best.resetAt || 0)) {
             best = entry;
         }
@@ -295,104 +257,74 @@ async function getEffectiveReset(client, rule, actorId) {
 
 async function clearActionLock(client, scope, userId, action) {
     if (action === 'ALL') {
-        const DutyMeta = client?.models?.['staff-management-system']?.['DutyMeta'];
-        if (!DutyMeta || typeof DutyMeta.findAll !== 'function') return 0;
+        const DutyMeta = getDutyMeta(client);
+        if (!DutyMeta?.findAll) return 0;
         const rows = await DutyMeta.findAll();
-        let cleared = 0;
+        const toDelete = [];
         const resetUserIds = new Set();
         for (const row of rows) {
             const k = row.key || '';
-            const matchesServer = scope !== 'USER' && k.startsWith(META_PREFIX_SERVER_LOCK);
-            const matchesUser = scope !== 'SERVER' && (userId
-                ? k.startsWith(`${META_PREFIX_USER_LOCK}${userId}:`)
-                : k.startsWith(META_PREFIX_USER_LOCK));
-            if (matchesServer || matchesUser) {
-                if (k.startsWith(META_PREFIX_USER_LOCK)) {
-                    const rest = k.slice(META_PREFIX_USER_LOCK.length);
+            const matchSrv = scope !== 'USER' && k.startsWith(P_SLOCK);
+            const matchUsr = scope !== 'SERVER' && (userId ? k.startsWith(`${P_ULOCK}${userId}:`) : k.startsWith(P_ULOCK));
+            if (matchSrv || matchUsr) {
+                if (k.startsWith(P_ULOCK)) {
+                    const rest = k.slice(P_ULOCK.length);
                     const sep = rest.indexOf(':');
                     if (sep > 0) resetUserIds.add(rest.slice(0, sep));
                 }
-                await deleteMetaKey(client, k);
-                cleared++;
+                toDelete.push(k);
             }
         }
-        if (scope !== 'USER') {
-            await recordCounterReset(client, 'SERVER', null, ALL_ACTIONS);
-        }
+        await Promise.all(toDelete.map(k => deleteMetaKey(client, k)));
+        const resets = [];
+        if (scope !== 'USER') resets.push(recordCounterReset(client, 'SERVER', null, ALL_ACTIONS));
         if (scope !== 'SERVER') {
             if (userId) resetUserIds.add(userId);
-            for (const uid of resetUserIds) {
-                await recordCounterReset(client, 'USER', uid, ALL_ACTIONS);
-            }
+            for (const uid of resetUserIds) resets.push(recordCounterReset(client, 'USER', uid, ALL_ACTIONS));
         }
-        return cleared;
+        await Promise.all(resets);
+        return toDelete.length;
     }
 
-    if (scope === 'BOTH') {
-        await deleteMetaKey(client, `${META_PREFIX_SERVER_LOCK}${action}`);
-        if (userId) await deleteMetaKey(client, `${META_PREFIX_USER_LOCK}${userId}:${action}`);
-        await recordCounterReset(client, 'BOTH', userId, action);
-        return 1;
-    }
-
-    const key = scope === 'SERVER'
-        ? `${META_PREFIX_SERVER_LOCK}${action}`
-        : `${META_PREFIX_USER_LOCK}${userId}:${action}`;
-    await deleteMetaKey(client, key);
+    const deletes = [];
+    if (scope === 'SERVER' || scope === 'BOTH') deletes.push(deleteMetaKey(client, `${P_SLOCK}${action}`));
+    if ((scope === 'USER' || scope === 'BOTH') && userId) deletes.push(deleteMetaKey(client, `${P_ULOCK}${userId}:${action}`));
+    await Promise.all(deletes);
     await recordCounterReset(client, scope, userId, action);
     return 1;
 }
 
-async function clearAllUserLocks(client, userId) {
-    return clearActionLock(client, 'USER', userId, 'ALL');
-}
+const clearAllUserLocks = (client, userId) => clearActionLock(client, 'USER', userId, 'ALL');
 
 async function listActiveStates(client) {
-    const DutyMeta = client?.models?.['staff-management-system']?.['DutyMeta'];
-    if (!DutyMeta || typeof DutyMeta.findAll !== 'function') {
-        return { quarantines: [], userLocks: [], serverLocks: [] };
-    }
+    const DutyMeta = getDutyMeta(client);
+    if (!DutyMeta?.findAll) return { quarantines: [], userLocks: [], serverLocks: [] };
     const rows = await DutyMeta.findAll();
+    const nowMs = Date.now();
     const quarantines = [];
     const userLocks = [];
     const serverLocks = [];
+    const expiredKeys = [];
 
     for (const row of rows) {
         const key = row.key || '';
-        if (
-            !key.startsWith(META_PREFIX_QUARANTINE) &&
-            !key.startsWith(META_PREFIX_USER_LOCK) &&
-            !key.startsWith(META_PREFIX_SERVER_LOCK)
-        ) {
+        if (!key.startsWith(P_QUAR) && !key.startsWith(P_ULOCK) && !key.startsWith(P_SLOCK)) continue;
+        const data = parseJsonSafe(row.value);
+        if (!data || isExpired(data, nowMs)) {
+            expiredKeys.push(key);
             continue;
         }
-        let data = null;
-        try {
-            data = row.value ? JSON.parse(row.value) : null;
-        } catch (e) {
-            data = null;
-        }
-        if (!data || isExpired(data)) {
-            await deleteMetaKey(client, key).catch(() => {});
-            continue;
-        }
-        if (key.startsWith(META_PREFIX_QUARANTINE)) {
-            quarantines.push({ userId: key.slice(META_PREFIX_QUARANTINE.length), data });
-        } else if (key.startsWith(META_PREFIX_SERVER_LOCK)) {
-            serverLocks.push({ action: key.slice(META_PREFIX_SERVER_LOCK.length), data });
-        } else if (key.startsWith(META_PREFIX_USER_LOCK)) {
-            const rest = key.slice(META_PREFIX_USER_LOCK.length);
+        if (key.startsWith(P_QUAR)) quarantines.push({ userId: key.slice(P_QUAR.length), data });
+        else if (key.startsWith(P_SLOCK)) serverLocks.push({ action: key.slice(P_SLOCK.length), data });
+        else {
+            const rest = key.slice(P_ULOCK.length);
             const sep = rest.indexOf(':');
-            if (sep > 0) {
-                userLocks.push({
-                    userId: rest.slice(0, sep),
-                    action: rest.slice(sep + 1),
-                    data
-                });
-            }
+            if (sep > 0) userLocks.push({ userId: rest.slice(0, sep), action: rest.slice(sep + 1), data });
         }
     }
-
+    if (expiredKeys.length > 0) {
+        await Promise.all(expiredKeys.map(k => deleteMetaKey(client, k).catch(() => {})));
+    }
     return { quarantines, userLocks, serverLocks };
 }
 
@@ -400,61 +332,37 @@ async function canManageAntiRaid(client, guild, member) {
     if (!member) return false;
     if (guild?.ownerId && member.id === guild.ownerId) return true;
     const arCfg = getAntiRaidConfig(client);
-    const exempt = Array.isArray(arCfg.exemptUsers) ? arCfg.exemptUsers : [];
-    if (exempt.includes(member.id)) return true;
+    if (Array.isArray(arCfg.exemptUsers) && arCfg.exemptUsers.includes(member.id)) return true;
+    if (await getActiveQuarantine(client, member.id)) return false;
 
-    // Quarantined accounts cannot manage or lift their own quarantine
-    const quarantined = await getActiveQuarantine(client, member.id);
-    if (quarantined) return false;
-
-    const requiredPerm = arCfg.unquarantinePermission || 'Administrator';
-    if (requiredPerm === 'OwnerOnly') return false;
-    if (requiredPerm === 'Management') {
-        const generalConfig = getConfig(client, 'configuration') || {};
-        return checkStaffPermissions(member, generalConfig, 'management');
-    }
+    const perm = arCfg.unquarantinePermission || 'Administrator';
+    if (perm === 'OwnerOnly') return false;
+    if (perm === 'Management') return checkStaffPermissions(member, getConfig(client, 'configuration') || {}, 'management');
     return Boolean(member.permissions?.has?.('Administrator'));
 }
 
 async function respondInteraction(interaction, content) {
     if (!interaction) return;
     if (typeof interaction.isAutocomplete === 'function' && interaction.isAutocomplete()) {
-        await interaction.respond([]).catch(() => {});
-        return;
+        return interaction.respond([]).catch(() => {});
     }
-    if (interaction.deferred) {
-        await interaction.editReply({ content }).catch(() => {});
-        return;
-    }
+    if (interaction.deferred) return interaction.editReply({ content }).catch(() => {});
     if (interaction.replied) {
-        if (typeof interaction.followUp === 'function') {
-            await interaction.followUp({ content, flags: MessageFlags.Ephemeral }).catch(() => {});
-        }
-        return;
+        return interaction.followUp?.({ content, flags: MessageFlags.Ephemeral }).catch(() => {});
     }
-    if (typeof interaction.reply === 'function') {
-        await interaction.reply({ content, flags: MessageFlags.Ephemeral }).catch(() => {});
-    }
+    return interaction.reply?.({ content, flags: MessageFlags.Ephemeral }).catch(() => {});
 }
 
 async function rejectIfQuarantined(client, interaction) {
-    const arCfg = getAntiRaidConfig(client);
-    if (arCfg.enableAntiRaid === false) return false;
-
+    if (getAntiRaidConfig(client).enableAntiRaid === false) return false;
     const userId = interaction?.user?.id;
     if (!userId) return false;
-
     const guild = interaction.guild || client?.guilds?.cache?.get?.(client.guildID) || null;
     if (guild?.ownerId && userId === guild.ownerId) return false;
-
-    const quarantine = await getActiveQuarantine(client, userId);
-    if (!quarantine) return false;
+    if (!await getActiveQuarantine(client, userId)) return false;
 
     interaction._smsQuarantined = true;
-    await respondInteraction(
-        interaction,
-        localize('staff-management-system', 'err-ar-quarantined')
-    );
+    await respondInteraction(interaction, localize('staff-management-system', 'err-ar-quarantined'));
     return true;
 }
 
@@ -463,29 +371,20 @@ async function pruneOldEvents(client, force = false) {
     if (!force && now - lastPruneAt < PRUNE_INTERVAL_MS) return;
     lastPruneAt = now;
 
-    const EventModel = client?.models?.['staff-management-system']?.['AntiRaidEvent'];
-    if (!EventModel || typeof EventModel.destroy !== 'function') return;
-
-    const arCfg = getAntiRaidConfig(client);
-    const retentionHours = Math.max(1, parseInt(arCfg.evidenceRetentionHours, 10) || 24);
-    const rules = getAntiRaidRules(client);
-    const maxRuleHours = rules.reduce((max, r) => Math.max(max, Math.ceil((parseInt(r?.timeframeMinutes, 10) || 0) / 60)), 0);
-    const keepHours = Math.max(retentionHours, maxRuleHours + 1);
-    const cutoff = new Date(now - keepHours * 60 * 60 * 1000);
-
-    try {
-        await EventModel.destroy({ where: { createdAt: { [Op.lt]: cutoff } } });
-    } catch (e) {
-        client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-            context: 'pruning old anti-raid events',
-            error: e.message
-        }));
-    }
+    const EventModel = getEventModel(client);
+    if (!EventModel?.destroy) return;
+    const retentionHours = Math.max(1, parseInt(getAntiRaidConfig(client).evidenceRetentionHours, 10) || 24);
+    const maxRuleHours = getAntiRaidRules(client).reduce(
+        (max, r) => Math.max(max, Math.ceil((parseInt(r?.timeframeMinutes, 10) || 0) / 60)), 0
+    );
+    const cutoff = new Date(now - Math.max(retentionHours, maxRuleHours + 1) * 3600 * 1000);
+    await EventModel.destroy({ where: { createdAt: { [Op.lt]: cutoff } } })
+        .catch(e => logWarn(client, 'pruning old anti-raid events', e));
 }
 
 async function recordEvent(client, { actorId, action, targetId = null, channelId = null, summary = '', blocked = false, createdAt = new Date() }) {
-    const EventModel = client?.models?.['staff-management-system']?.['AntiRaidEvent'];
-    if (!EventModel || typeof EventModel.create !== 'function') return null;
+    const EventModel = getEventModel(client);
+    if (!EventModel?.create) return null;
     try {
         return await EventModel.create({
             actorId: String(actorId),
@@ -497,44 +396,29 @@ async function recordEvent(client, { actorId, action, targetId = null, channelId
             createdAt
         });
     } catch (e) {
-        client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-            context: 'recording anti-raid event',
-            error: e.message
-        }));
+        logWarn(client, 'recording anti-raid event', e);
         return null;
     }
 }
 
-async function fetchMatchingEvents(client, { rule, actorId, sinceDate }) {
-    const EventModel = client?.models?.['staff-management-system']?.['AntiRaidEvent'];
-    if (!EventModel || typeof EventModel.findAll !== 'function') return [];
-
-    const where = {
-        blocked: false,
-        createdAt: { [Op.gte]: sinceDate }
-    };
-    if (rule.scope !== 'SERVER') where.actorId = String(actorId);
-    if (rule.action !== ALL_ACTIONS) where.action = rule.action;
-
-    const rows = await EventModel.findAll({
-        where,
-        order: [['createdAt', 'ASC']]
-    });
-    if (!Array.isArray(rows) || rows.length === 0) return [];
-
-    const reset = await getEffectiveReset(client, rule, actorId);
-    if (!reset) return rows;
-
-    const resetAfterId = Number.isFinite(Number(reset.afterEventId)) ? Number(reset.afterEventId) : null;
-    const resetAtMs = Number(reset.resetAt) || 0;
+// Filters a pre-fetched event list for a specific rule and reset watermark
+function filterEventsForRule(rows, rule, actorId, sinceMs, reset) {
+    const resetAfterId = reset && Number.isFinite(Number(reset.afterEventId)) ? Number(reset.afterEventId) : null;
+    const resetAtMs = reset ? (Number(reset.resetAt) || 0) : 0;
+    const actorStr = String(actorId);
 
     return rows.filter(ev => {
-        const evId = Number(ev?.id);
-        if (resetAfterId !== null && Number.isFinite(evId)) {
-            return evId > resetAfterId;
+        if (ev.blocked) return false;
+        const evTime = ev.createdAt ? new Date(ev.createdAt).getTime() : 0;
+        if (evTime < sinceMs) return false;
+        if (rule.scope !== 'SERVER' && String(ev.actorId) !== actorStr) return false;
+        if (rule.action !== ALL_ACTIONS && ev.action !== rule.action) return false;
+        if (reset) {
+            const evId = Number(ev?.id);
+            if (resetAfterId !== null && Number.isFinite(evId)) return evId > resetAfterId;
+            return evTime > resetAtMs;
         }
-        const evTime = ev?.createdAt ? new Date(ev.createdAt).getTime() : 0;
-        return evTime > resetAtMs;
+        return true;
     });
 }
 
@@ -570,12 +454,9 @@ function buildAlertButtons({ actorId, quarantined, lockTargets }) {
 function formatTimelineLines(events) {
     return events.slice(-MAX_TIMELINE_EVENTS).map(ev => {
         const tsDate = ev.createdAt ? new Date(ev.createdAt) : new Date();
-        const utc = formatUtcSecond(tsDate);
-        const rel = dateToDiscordTimestamp(tsDate, 'T');
         const chan = ev.channelId ? `<#${ev.channelId}>` : localize('staff-management-system', 'ar-chan-unknown');
         const flag = ev.blocked ? ' **[BLOCKED]**' : '';
-        const detail = ev.summary || getActionLabel(ev.action);
-        return `\`${utc}\` (${rel}) | ${chan} |${flag} ${detail}`;
+        return `\`${formatUtcSecond(tsDate)}\` (${dateToDiscordTimestamp(tsDate, 'T')}) | ${chan} |${flag} ${ev.summary || getActionLabel(ev.action)}`;
     });
 }
 
@@ -599,10 +480,7 @@ async function sendForensicAlert(client, guild, { actorId, actorTag, action, cha
             },
             {
                 name: localize('staff-management-system', 'ar-field-rules'),
-                value: triggeredRules.map(r => {
-                    const label = r.ruleName?.trim() || getActionLabel(r.action);
-                    return `• **${label}** - ${r.maxActions} in ${r.timeframeMinutes}m (${r.scope})`;
-                }).join('\n').slice(0, 1024),
+                value: triggeredRules.map(r => `• **${r.ruleName?.trim() || getActionLabel(r.action)}** - ${r.maxActions} in ${r.timeframeMinutes}m (${r.scope})`).join('\n').slice(0, 1024),
                 inline: false
             },
             {
@@ -615,12 +493,7 @@ async function sendForensicAlert(client, guild, { actorId, actorTag, action, cha
 
     const timelineLines = formatTimelineLines(timelineEvents);
     if (timelineLines.length > 0) {
-        const fields = chunkFieldLines(
-            localize('staff-management-system', 'ar-field-timeline'),
-            timelineLines,
-            '\n'
-        );
-        embed.addFields(fields.slice(0, 3));
+        embed.addFields(chunkFieldLines(localize('staff-management-system', 'ar-field-timeline'), timelineLines, '\n').slice(0, 3));
     }
 
     const pingParts = [];
@@ -641,108 +514,101 @@ async function sendForensicAlert(client, guild, { actorId, actorTag, action, cha
     };
 
     const channelIdTarget = getSafeChannelId(arCfg.alertChannel) || getSafeChannelId(generalConfig.generalLogChannel);
-    let sentUrl = null;
-    if (channelIdTarget && guild?.channels?.fetch) {
-        const channel = await guild.channels.fetch(channelIdTarget).catch(() => null);
-        if (channel?.send) {
-            const sentMsg = await channel.send(payload).catch(e => {
-                client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-                    context: 'sending anti-raid alert embed',
-                    error: e.message
-                }));
-                return null;
-            });
-            sentUrl = sentMsg?.url || null;
-        }
-    }
+    const channel = await fetchChannel(guild, channelIdTarget);
+    const sentMsg = channel?.send
+        ? await channel.send(payload).catch(e => { logError(client, 'sending anti-raid alert embed', e); return null; })
+        : null;
+    const sentUrl = sentMsg?.url || null;
 
-    // Tamper-resistant admin DMs (excludes the offending user)
+    // Phase 1: DM cached admins immediately; Phase 2: reconcile with a fresh guild fetch in background
     if (arCfg.dmAlertAdmins !== false && guild?.members) {
-        let members = guild.members.cache;
-        if (typeof guild.members.fetch === 'function') {
-            const fetched = await guild.members.fetch().catch(() => null);
-            if (fetched) members = fetched;
-        }
-        const iterable = members && typeof members.values === 'function'
-            ? Array.from(members.values())
-            : [];
-        const admins = iterable.filter(m =>
-            m?.user && !m.user.bot && m.user.id !== actorId && m.permissions?.has?.('Administrator')
-        );
         const dmEmbed = EmbedBuilder.from(embed.toJSON());
-        if (sentUrl) {
-            dmEmbed.setURL(sentUrl);
+        if (sentUrl) dmEmbed.setURL(sentUrl);
+        const dmPayload = {
+            content: localize('staff-management-system', 'dm-ar-alert', { guild: guild.name || 'Server' }),
+            embeds: [dmEmbed.toJSON()],
+            allowedMentions: { parse: [] }
+        };
+
+        const cachedAdmins = getCachedAdminMembers(guild).filter(m => m.user.id !== actorId);
+        const cachedIds = new Set(cachedAdmins.map(a => a.user.id));
+        const sentDms = new Map();
+
+        if (cachedAdmins.length > 0) {
+            await Promise.allSettled(cachedAdmins.map(async admin => {
+                try {
+                    const dmMsg = await admin.user.send(dmPayload);
+                    if (dmMsg && typeof dmMsg.delete === 'function') sentDms.set(admin.user.id, dmMsg);
+                } catch (e) {
+                    logWarn(client, `DMing admin ${admin.user.tag || admin.user.id} for anti-raid alert`, e);
+                }
+            }));
         }
-        for (const admin of admins) {
-            await admin.user.send({
-                content: localize('staff-management-system', 'dm-ar-alert', { guild: guild.name || 'Server' }),
-                embeds: [dmEmbed.toJSON()],
-                allowedMentions: { parse: [] }
-            }).catch(e => {
-                client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                    context: `DMing admin ${admin.user.tag || admin.user.id} for anti-raid alert`,
-                    error: e.message
-                }));
-            });
+
+        if (typeof guild.members.fetch === 'function') {
+            reconcileAdminDms(client, guild, { actorId, cachedIds, sentDms, dmPayload })
+                .catch(e => logWarn(client, 'reconciling anti-raid admin DMs', e));
         }
     }
 
-    return sentUrl;
+    return sentMsg?.id ? { channelId: sentMsg.channelId || channel?.id || channelIdTarget, messageId: sentMsg.id, url: sentUrl } : null;
+}
+
+// Re-checks Discord's live member list in background to DM missed admins and remove DMs sent to ex-admins
+async function reconcileAdminDms(client, guild, { actorId, cachedIds, sentDms, dmPayload }) {
+    const freshAdmins = await fetchFreshAdminMembers(guild, 10 * 1000);
+    if (!freshAdmins) return;
+
+    const validAdmins = freshAdmins.filter(m => m.user.id !== actorId);
+    const validIds = new Set(validAdmins.map(m => m.user.id));
+    const missingAdmins = validAdmins.filter(m => !cachedIds.has(m.user.id));
+    const revokedDms = Array.from(sentDms.entries()).filter(([uid]) => !validIds.has(uid));
+
+    const tasks = [
+        ...missingAdmins.map(admin =>
+            admin.user.send(dmPayload).catch(e => logWarn(client, `DMing missed admin ${admin.user.tag || admin.user.id} for anti-raid alert`, e))
+        ),
+        ...revokedDms.map(([uid, dmMsg]) =>
+            dmMsg.delete().catch(e => {
+                if (e?.code !== 10008) logWarn(client, `deleting stale anti-raid DM for former admin ${uid}`, e);
+            })
+        )
+    ];
+
+    if (tasks.length > 0) await Promise.allSettled(tasks);
 }
 
 /**
- * Checks quarantine, active locks, and rate-limit rules BEFORE executing a sensitive action.
- * Records the action in AntiRaidEvent if allowed (or as blocked if denied).
+ * Checks quarantine, active locks, and rate-limit rules before executing a sensitive action.
+ * Releases the guild mutex before sending Discord alerts so REST calls never block other commands.
  */
 async function checkAndRecordAntiRaid(client, opts) {
     const arCfg = getAntiRaidConfig(client);
     if (arCfg.enableAntiRaid === false) return { allowed: true };
 
-    const {
-        interaction = null,
-        guild = null,
-        actor = null,
-        action,
-        targetId = null,
-        channelId = null,
-        summary = ''
-    } = opts || {};
-
-    if (!action) return { allowed: true };
+    const { interaction = null, guild = null, actor = null, action, targetId = null, channelId = null, summary = '' } = opts || {};
     const actorUser = actor || interaction?.user;
     const actorId = actorUser?.id;
-    if (!actorId) return { allowed: true };
+    if (!action || !actorId) return { allowed: true };
 
     const guildObj = guild || interaction?.guild || client?.guilds?.cache?.get?.(client.guildID) || null;
     const chanId = channelId || interaction?.channelId || interaction?.channel?.id || null;
 
-    return runSerialized(guildObj?.id || client?.guildID, async () => {
+    const evalResult = await runSerialized(guildObj?.id || client?.guildID, async () => {
         const now = new Date();
         const nowMs = now.getTime();
-
-        // 1. Quarantine check (server owner always bypasses as break-glass)
         const isOwner = Boolean(guildObj?.ownerId && actorId === guildObj.ownerId);
-        if (!isOwner) {
-            const quarantine = await getActiveQuarantine(client, actorId);
-            if (quarantine) {
-                await recordEvent(client, { actorId, action, targetId, channelId: chanId, summary, blocked: true, createdAt: now });
-                return {
-                    allowed: false,
-                    reason: 'QUARANTINED',
-                    quarantined: true,
-                    message: localize('staff-management-system', 'err-ar-quarantined')
-                };
-            }
+
+        if (!isOwner && await getActiveQuarantine(client, actorId)) {
+            await recordEvent(client, { actorId, action, targetId, channelId: chanId, summary, blocked: true, createdAt: now });
+            return { allowed: false, reason: 'QUARANTINED', quarantined: true, message: localize('staff-management-system', 'err-ar-quarantined') };
         }
 
-        // 2. Trusted exempt users bypass rule enforcement (still logged for audit visibility)
         if (isExemptUser(client, guildObj, actorId)) {
             await recordEvent(client, { actorId, action, targetId, channelId: chanId, summary, blocked: false, createdAt: now });
-            await pruneOldEvents(client);
-            return { allowed: true };
+            return { allowed: true, shouldPrune: true };
         }
 
-        // 3. Already-active lock check (logs silently without re-pinging @here)
         const activeLock = await getActiveActionLock(client, actorId, action);
         if (activeLock) {
             await recordEvent(client, { actorId, action, targetId, channelId: chanId, summary, blocked: true, createdAt: now });
@@ -751,64 +617,65 @@ async function checkAndRecordAntiRaid(client, opts) {
                 allowed: false,
                 reason: 'LOCKED',
                 scope: activeLock.scope,
-                message: localize('staff-management-system', key, {
-                    action: getActionLabel(activeLock.action)
-                })
+                message: localize('staff-management-system', key, { action: getActionLabel(activeLock.action) })
             };
         }
 
-        // 4. Evaluate all enabled rules matching this action
-        const rules = getAntiRaidRules(client).filter(r =>
-            r && r.enabled !== false && (r.action === action || r.action === ALL_ACTIONS)
-        );
-        const triggered = [];
+        const rules = getAntiRaidRules(client).filter(r => r && r.enabled !== false && (r.action === action || r.action === ALL_ACTIONS));
+        const EventModel = getEventModel(client);
+        let triggered = [];
         const evidenceMap = new Map();
 
-        for (const rule of rules) {
-            const maxActions = Math.max(1, parseInt(rule.maxActions, 10) || 1);
-            const timeframeMinutes = Math.max(1, parseInt(rule.timeframeMinutes, 10) || 1);
-            const sinceDate = new Date(nowMs - timeframeMinutes * 60 * 1000);
-            const matching = await fetchMatchingEvents(client, { rule, actorId, sinceDate });
-            if (matching.length >= maxActions) {
-                triggered.push(rule);
-                for (const ev of matching) {
-                    const idKey = ev.id || `${ev.actorId}:${ev.action}:${new Date(ev.createdAt).getTime()}`;
-                    evidenceMap.set(idKey, ev);
+        if (rules.length > 0 && EventModel?.findAll) {
+            // Single DB query over the widest rule window, then filter per rule in memory
+            const maxMins = rules.reduce((m, r) => Math.max(m, Math.max(1, parseInt(r.timeframeMinutes, 10) || 1)), 1);
+            const hasServerRule = rules.some(r => r.scope === 'SERVER');
+            const hasAllRule = rules.some(r => r.action === ALL_ACTIONS);
+            const where = { blocked: false, createdAt: { [Op.gte]: new Date(nowMs - maxMins * 60 * 1000) } };
+            if (!hasServerRule) where.actorId = String(actorId);
+            if (!hasAllRule) where.action = action;
+
+            const [rows, resets] = await Promise.all([
+                EventModel.findAll({ where, order: [['createdAt', 'ASC']] }),
+                Promise.all(rules.map(r => getEffectiveReset(client, r, actorId)))
+            ]);
+            const eventRows = Array.isArray(rows) ? rows : [];
+
+            for (let i = 0; i < rules.length; i++) {
+                const rule = rules[i];
+                const maxActions = Math.max(1, parseInt(rule.maxActions, 10) || 1);
+                const tfMins = Math.max(1, parseInt(rule.timeframeMinutes, 10) || 1);
+                const matching = filterEventsForRule(eventRows, rule, actorId, nowMs - tfMins * 60 * 1000, resets[i]);
+                if (matching.length >= maxActions) {
+                    triggered.push(rule);
+                    for (const ev of matching) {
+                        evidenceMap.set(ev.id || `${ev.actorId}:${ev.action}:${new Date(ev.createdAt).getTime()}`, ev);
+                    }
                 }
             }
         }
 
         if (triggered.length === 0) {
             await recordEvent(client, { actorId, action, targetId, channelId: chanId, summary, blocked: false, createdAt: now });
-            await pruneOldEvents(client);
-            return { allowed: true };
+            return { allowed: true, shouldPrune: true };
         }
 
-        // 5. Rule(s) triggered: record blocked attempt, apply locks & quarantine, alert
         const blockedEvent = await recordEvent(client, { actorId, action, targetId, channelId: chanId, summary, blocked: true, createdAt: now });
-        const timelineEvents = [...evidenceMap.values()].sort(
-            (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-        );
+        const timelineEvents = [...evidenceMap.values()].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
         timelineEvents.push(blockedEvent || { actorId, action, targetId, channelId: chanId, summary, blocked: true, createdAt: now });
 
         let quarantined = false;
         let shouldSendAlert = false;
         let hasIndefiniteBlock = false;
         let primaryBlockDuration = 0;
+        let quarantineExpiry;
+        let quarantineMeta = null;
         const lockTargets = [];
         const seenLocks = new Set();
         const lockExpiries = new Map();
-        const quarantineTaken = [];
+        const lockWrites = [];
 
-        const isStricterExpiry = (candidate, current) => {
-            if (current === undefined) return true;
-            if (current === null) return false; // indefinite already set
-            if (candidate === null) return true; // indefinite always beats finite
-            return candidate > current;
-        };
-
-        let quarantineExpiry = undefined;
-        let quarantineRuleMeta = null;
+        const isStricter = (cand, curr) => curr === undefined || (curr !== null && (cand === null || cand > curr));
 
         for (const rule of triggered) {
             if (rule.sendAlert !== false) shouldSendAlert = true;
@@ -822,21 +689,12 @@ async function checkAndRecordAntiRaid(client, opts) {
                 primaryBlockDuration = blockMins;
             }
 
-            const scopes = rule.scope === 'USER_AND_SERVER'
-                ? ['USER', 'SERVER']
-                : [rule.scope === 'SERVER' ? 'SERVER' : 'USER'];
-
+            const scopes = rule.scope === 'USER_AND_SERVER' ? ['USER', 'SERVER'] : [rule.scope === 'SERVER' ? 'SERVER' : 'USER'];
             for (const scope of scopes) {
                 const lockId = `${scope}:${rule.action}`;
-                if (isStricterExpiry(blockExpiresAt, lockExpiries.get(lockId))) {
-                    await setActionLock(client, scope, scope === 'USER' ? actorId : null, rule.action, {
-                        ruleName,
-                        action: rule.action,
-                        triggeredBy: actorId,
-                        triggeredAt: nowMs,
-                        expiresAt: blockExpiresAt
-                    });
+                if (isStricter(blockExpiresAt, lockExpiries.get(lockId))) {
                     lockExpiries.set(lockId, blockExpiresAt);
+                    lockWrites.push({ scope, userId: scope === 'USER' ? actorId : null, action: rule.action, entry: { ruleName, action: rule.action, triggeredBy: actorId, triggeredAt: nowMs, expiresAt: blockExpiresAt } });
                 }
                 if (!seenLocks.has(lockId)) {
                     seenLocks.add(lockId);
@@ -848,46 +706,20 @@ async function checkAndRecordAntiRaid(client, opts) {
                 quarantined = true;
                 const qMins = Math.max(0, parseInt(rule.quarantineDurationMinutes, 10) || 0);
                 const qExpiry = qMins > 0 ? nowMs + qMins * 60 * 1000 : null;
-                if (isStricterExpiry(qExpiry, quarantineExpiry)) {
+                if (isStricter(qExpiry, quarantineExpiry)) {
                     quarantineExpiry = qExpiry;
-                    quarantineRuleMeta = {
-                        ruleName,
-                        action: rule.action,
-                        triggeredAt: nowMs,
-                        expiresAt: qExpiry,
-                        reason: `${ruleName} (${rule.maxActions} in ${rule.timeframeMinutes}m)`,
-                        durationMins: qMins
-                    };
+                    quarantineMeta = { ruleName, action: rule.action, triggeredAt: nowMs, expiresAt: qExpiry, reason: `${ruleName} (${rule.maxActions} in ${rule.timeframeMinutes}m)`, durationMins: qMins };
                 }
             }
-        }
-
-        if (quarantined && quarantineRuleMeta) {
-            await setQuarantine(client, actorId, {
-                ruleName: quarantineRuleMeta.ruleName,
-                action: quarantineRuleMeta.action,
-                triggeredAt: quarantineRuleMeta.triggeredAt,
-                expiresAt: quarantineRuleMeta.expiresAt,
-                reason: quarantineRuleMeta.reason
-            });
-            quarantineTaken.push(localize('staff-management-system', 'ar-taken-quarantine', {
-                duration: formatDurationMinutes(quarantineRuleMeta.durationMins)
-            }));
         }
 
         if (quarantined && arCfg.autoPauseServerOnQuarantine) {
             const pauseMins = hasIndefiniteBlock ? 0 : primaryBlockDuration;
             const pauseExpiresAt = pauseMins > 0 ? nowMs + pauseMins * 60 * 1000 : null;
             const lockId = `SERVER:${action}`;
-            if (isStricterExpiry(pauseExpiresAt, lockExpiries.get(lockId))) {
-                await setActionLock(client, 'SERVER', null, action, {
-                    ruleName: 'Auto-pause on quarantine',
-                    action,
-                    triggeredBy: actorId,
-                    triggeredAt: nowMs,
-                    expiresAt: pauseExpiresAt
-                });
+            if (isStricter(pauseExpiresAt, lockExpiries.get(lockId))) {
                 lockExpiries.set(lockId, pauseExpiresAt);
+                lockWrites.push({ scope: 'SERVER', userId: null, action, entry: { ruleName: 'Auto-pause on quarantine', action, triggeredBy: actorId, triggeredAt: nowMs, expiresAt: pauseExpiresAt } });
             }
             if (!seenLocks.has(lockId)) {
                 seenLocks.add(lockId);
@@ -895,71 +727,227 @@ async function checkAndRecordAntiRaid(client, opts) {
             }
         }
 
-        const actionsTaken = [
-            ...lockTargets.map(lt => {
-                const exp = lockExpiries.get(`${lt.scope}:${lt.action}`);
-                const mins = exp === null ? 0 : Math.max(1, Math.round((exp - nowMs) / 60000));
-                return lt.scope === 'SERVER'
-                    ? localize('staff-management-system', 'ar-taken-server-lock', {
-                        action: getActionLabel(lt.action),
-                        duration: formatDurationMinutes(mins)
-                    })
-                    : localize('staff-management-system', 'ar-taken-user-lock', {
-                        action: getActionLabel(lt.action),
-                        duration: formatDurationMinutes(mins)
-                    });
-            }),
-            ...quarantineTaken
-        ];
-
-        client.logger?.warn?.(localize('staff-management-system', 'log-ar-triggered', {
-            user: actorUser?.tag || actorId,
-            action: getActionLabel(action),
-            quarantined: quarantined ? 'yes' : 'no'
-        }));
-
-        if (shouldSendAlert) {
-            await sendForensicAlert(client, guildObj, {
-                actorId,
-                actorTag: actorUser?.tag || actorUser?.username || '',
-                action,
-                channelId: chanId,
-                triggeredRules: triggered,
-                timelineEvents,
-                actionsTaken,
-                quarantined,
-                lockTargets,
-                triggeredAt: now
-            });
+        // Persist final winning expiry per lockId in parallel
+        const finalLocks = new Map(lockWrites.map(w => [`${w.scope}:${w.action}`, w]));
+        const writes = [...finalLocks.values()].map(w => setActionLock(client, w.scope, w.userId, w.action, w.entry));
+        if (quarantined && quarantineMeta) {
+            writes.push(setQuarantine(client, actorId, {
+                ruleName: quarantineMeta.ruleName,
+                action: quarantineMeta.action,
+                triggeredAt: quarantineMeta.triggeredAt,
+                expiresAt: quarantineMeta.expiresAt,
+                reason: quarantineMeta.reason
+            }));
         }
+        await Promise.all(writes);
 
-        await pruneOldEvents(client, true);
-
-        const message = quarantined
-            ? localize('staff-management-system', 'err-ar-quarantined')
-            : localize('staff-management-system', 'err-ar-blocked-triggered', {
-                action: getActionLabel(action)
+        const actionsTaken = lockTargets.map(lt => {
+            const exp = lockExpiries.get(`${lt.scope}:${lt.action}`);
+            const mins = exp === null ? 0 : Math.max(1, Math.round((exp - nowMs) / 60000));
+            return localize('staff-management-system', lt.scope === 'SERVER' ? 'ar-taken-server-lock' : 'ar-taken-user-lock', {
+                action: getActionLabel(lt.action),
+                duration: formatDurationMinutes(mins)
             });
+        });
+        if (quarantined && quarantineMeta) {
+            actionsTaken.push(localize('staff-management-system', 'ar-taken-quarantine', {
+                duration: formatDurationMinutes(quarantineMeta.durationMins)
+            }));
+        }
 
         return {
             allowed: false,
             reason: 'RULE_TRIGGERED',
             quarantined,
-            message
+            message: quarantined
+                ? localize('staff-management-system', 'err-ar-quarantined')
+                : localize('staff-management-system', 'err-ar-blocked-triggered', { action: getActionLabel(action) }),
+            alertData: shouldSendAlert
+                ? { actorId, actorTag: actorUser?.tag || actorUser?.username || '', action, channelId: chanId, triggeredRules: triggered, timelineEvents, actionsTaken, quarantined, lockTargets, triggeredAt: now }
+                : null
         };
     });
+
+    if (evalResult.shouldPrune) {
+        await pruneOldEvents(client);
+        return { allowed: true };
+    }
+    if (evalResult.alertData) {
+        client.logger?.warn?.(localize('staff-management-system', 'log-ar-triggered', {
+            user: evalResult.alertData.actorTag || evalResult.alertData.actorId,
+            action: getActionLabel(evalResult.alertData.action),
+            quarantined: evalResult.quarantined ? 'yes' : 'no'
+        }));
+        const alertRef = await sendForensicAlert(client, guildObj, evalResult.alertData);
+        if (alertRef?.channelId && alertRef?.messageId) {
+            await attachAlertRefToEntries(client, {
+                actorId: evalResult.alertData.actorId,
+                quarantined: evalResult.quarantined,
+                lockTargets: evalResult.alertData.lockTargets,
+                channelId: alertRef.channelId,
+                messageId: alertRef.messageId
+            });
+        }
+        await pruneOldEvents(client, true);
+    }
+
+    return { allowed: evalResult.allowed, reason: evalResult.reason, scope: evalResult.scope, quarantined: evalResult.quarantined, message: evalResult.message };
+}
+
+// ---------- Alert message syncing ----------
+async function attachAlertRefToEntries(client, { actorId, quarantined, lockTargets, channelId, messageId }) {
+    const keys = new Set();
+    if (quarantined && actorId) keys.add(`${P_QUAR}${actorId}`);
+    for (const lt of lockTargets || []) {
+        keys.add(lt.scope === 'SERVER' ? `${P_SLOCK}${lt.action}` : `${P_ULOCK}${lt.actorId || actorId}:${lt.action}`);
+    }
+    const entries = await readMetaJsonBatch(client, [...keys]);
+    const newRef = { channelId, messageId };
+    await Promise.all(entries.map(({ key, value: entry }) => {
+        if (!entry) return null;
+        const refMap = new Map();
+        for (const r of (Array.isArray(entry.alertRefs) ? entry.alertRefs : [])) {
+            if (r?.channelId && r?.messageId) refMap.set(`${r.channelId}:${r.messageId}`, r);
+        }
+        if (entry.alertChannelId && entry.alertMessageId) {
+            refMap.set(`${entry.alertChannelId}:${entry.alertMessageId}`, { channelId: entry.alertChannelId, messageId: entry.alertMessageId });
+        }
+        refMap.set(`${channelId}:${messageId}`, newRef);
+        return writeMetaJson(client, key, { ...entry, alertChannelId: channelId, alertMessageId: messageId, alertRefs: [...refMap.values()] });
+    }));
+}
+
+function addRefs(map, entry) {
+    if (!entry) return;
+    if (Array.isArray(entry.alertRefs)) {
+        for (const r of entry.alertRefs) {
+            if (r?.channelId && r?.messageId) map.set(`${r.channelId}:${r.messageId}`, { channelId: r.channelId, messageId: r.messageId });
+        }
+    }
+    if (entry.alertChannelId && entry.alertMessageId) {
+        map.set(`${entry.alertChannelId}:${entry.alertMessageId}`, { channelId: entry.alertChannelId, messageId: entry.alertMessageId });
+    }
+}
+
+async function collectAlertRefsForQuarantine(client, userId, includeUserLocks) {
+    const refs = new Map();
+    addRefs(refs, await readMetaJson(client, `${P_QUAR}${userId}`));
+    if (includeUserLocks) {
+        const DutyMeta = getDutyMeta(client);
+        if (DutyMeta?.findAll) {
+            const prefix = `${P_ULOCK}${userId}:`;
+            for (const row of await DutyMeta.findAll()) {
+                if (row?.key?.startsWith(prefix)) addRefs(refs, parseJsonSafe(row.value));
+            }
+        }
+    }
+    return [...refs.values()];
+}
+
+async function collectAlertRefsForLock(client, scope, userId, action) {
+    const refs = new Map();
+    if (action === 'ALL') {
+        const DutyMeta = getDutyMeta(client);
+        if (DutyMeta?.findAll) {
+            for (const row of await DutyMeta.findAll()) {
+                const k = row?.key || '';
+                const matchSrv = scope !== 'USER' && k.startsWith(P_SLOCK);
+                const matchUsr = scope !== 'SERVER' && (userId ? k.startsWith(`${P_ULOCK}${userId}:`) : k.startsWith(P_ULOCK));
+                if (matchSrv || matchUsr) addRefs(refs, parseJsonSafe(row.value));
+            }
+        }
+        return [...refs.values()];
+    }
+    const keys = [];
+    if (scope === 'SERVER' || scope === 'BOTH') keys.push(`${P_SLOCK}${action}`);
+    if ((scope === 'USER' || scope === 'BOTH') && userId) keys.push(`${P_ULOCK}${userId}:${action}`);
+    for (const { value } of await readMetaJsonBatch(client, keys)) addRefs(refs, value);
+    return [...refs.values()];
+}
+
+function isAlertButtonRelevant(customId, activeStates) {
+    if (!customId?.startsWith('staff-mgmt_ar-')) return true;
+    const parts = customId.split('_');
+    if (parts[1] === 'ar-unq') return activeStates.quarantines.some(q => q.userId === parts[2]);
+    if (parts[1] === 'ar-unl') {
+        const action = decodeActionId(parts[2]);
+        const scope = parts[3] === 'BOTH' ? 'BOTH' : (parts[3] === 'SERVER' ? 'SERVER' : 'USER');
+        const uid = parts[4] && parts[4] !== '0' ? parts[4] : null;
+        const srv = scope !== 'USER' && activeStates.serverLocks.some(l => action === 'ALL' || l.action === action);
+        const usr = scope !== 'SERVER' && activeStates.userLocks.some(l => (!uid || l.userId === uid) && (action === 'ALL' || l.action === action));
+        return srv || usr;
+    }
+    return true;
+}
+
+async function computeRemainingAlertButtons(client, message, cachedStates = null) {
+    const firstRow = message?.components?.[0];
+    const components = Array.isArray(firstRow?.components) ? firstRow.components : (firstRow?.data?.components || []);
+    if (components.length === 0) return [];
+    const activeStates = cachedStates || await listActiveStates(client);
+    const remaining = components.filter(btn => {
+        const cid = btn?.customId || btn?.data?.custom_id || btn?.custom_id;
+        return cid && isAlertButtonRelevant(cid, activeStates);
+    });
+    if (remaining.length === 0) return [];
+    return [new ActionRowBuilder().addComponents(
+        remaining.map(b => ButtonBuilder.from(typeof b.toJSON === 'function' ? b.toJSON() : (b.data || b)))
+    ).toJSON()];
+}
+
+async function syncAlertMessages(client, guild, alertRefs, resolutionLine, excludeRef = null) {
+    const guildObj = guild || client?.guilds?.cache?.get?.(client.guildID) || null;
+    if (!guildObj || !Array.isArray(alertRefs) || alertRefs.length === 0) return;
+
+    const uniqueRefs = [];
+    const seen = new Set();
+    for (const ref of alertRefs) {
+        if (!ref?.channelId || !ref?.messageId) continue;
+        const k = `${ref.channelId}:${ref.messageId}`;
+        if (seen.has(k) || (excludeRef && excludeRef.channelId === ref.channelId && excludeRef.messageId === ref.messageId)) continue;
+        seen.add(k);
+        uniqueRefs.push(ref);
+    }
+    if (uniqueRefs.length === 0) return;
+
+    const activeStates = await listActiveStates(client);
+    await Promise.allSettled(uniqueRefs.map(async (ref) => {
+        try {
+            const channel = await fetchChannel(guildObj, ref.channelId);
+            if (!channel) {
+                logWarn(client, `fetching anti-raid alert channel ${ref.channelId}`, 'channel not found');
+                return;
+            }
+            let msg = channel.messages?.cache?.get?.(ref.messageId) || null;
+            if (!msg && channel.messages?.fetch) {
+                msg = await channel.messages.fetch(ref.messageId).catch(e => {
+                    logWarn(client, `fetching anti-raid alert message ${ref.messageId}`, e);
+                    return null;
+                });
+            }
+            if (!msg?.edit) {
+                logWarn(client, `syncing anti-raid alert message ${ref.messageId}`, 'message could not be loaded');
+                return;
+            }
+            const remaining = await computeRemainingAlertButtons(client, msg, activeStates);
+            const embed = msg.embeds?.[0] ? EmbedBuilder.from(msg.embeds[0]) : applyFooter(client, new EmbedBuilder());
+            if (remaining.length === 0) embed.setColor('Green');
+            embed.addFields({ name: localize('staff-management-system', 'ar-field-resolved'), value: resolutionLine, inline: false });
+            await msg.edit({ embeds: [embed.toJSON()], components: remaining });
+        } catch (e) {
+            logWarn(client, `updating anti-raid alert message ${ref.messageId}`, e);
+        }
+    }));
 }
 
 // ---------- Management commands & alert buttons ----------
 async function handleAntiRaidStatus(client, interaction) {
-    const allowed = await canManageAntiRaid(client, interaction.guild, interaction.member);
-    if (!allowed) {
+    if (!await canManageAntiRaid(client, interaction.guild, interaction.member)) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-gen-no-perm') });
     }
-
     const { quarantines, userLocks, serverLocks } = await listActiveStates(client);
-    const rules = getAntiRaidRules(client);
-    const enabledCount = rules.filter(r => r && r.enabled !== false).length;
+    const fmtExp = (data) => data.expiresAt ? dateToDiscordTimestamp(new Date(data.expiresAt), 'R') : localize('staff-management-system', 'ar-indefinite');
+    const none = localize('staff-management-system', 'info-none');
     const arCfg = getAntiRaidConfig(client);
 
     const embed = applyFooter(client, new EmbedBuilder()
@@ -967,127 +955,81 @@ async function handleAntiRaidStatus(client, interaction) {
         .setColor(quarantines.length > 0 || serverLocks.length > 0 ? 'Orange' : 'Green')
         .setDescription(localize('staff-management-system', 'ar-status-desc', {
             enabled: arCfg.enableAntiRaid !== false ? 'Enabled' : 'Disabled',
-            rules: enabledCount,
+            rules: getAntiRaidRules(client).filter(r => r && r.enabled !== false).length,
             hierarchy: isHierarchySafeguardEnabled(client) ? 'Enabled' : 'Disabled'
         }))
         .addFields(
-            {
-                name: localize('staff-management-system', 'ar-status-quarantines'),
-                value: quarantines.length > 0
-                    ? quarantines.map(q => {
-                        const exp = q.data.expiresAt ? dateToDiscordTimestamp(new Date(q.data.expiresAt), 'R') : localize('staff-management-system', 'ar-indefinite');
-                        return `• <@${q.userId}> - ${q.data.reason || 'Manual quarantine'} (${exp})`;
-                    }).join('\n').slice(0, 1024)
-                    : localize('staff-management-system', 'info-none'),
-                inline: false
-            },
-            {
-                name: localize('staff-management-system', 'ar-status-server-locks'),
-                value: serverLocks.length > 0
-                    ? serverLocks.map(l => {
-                        const exp = l.data.expiresAt ? dateToDiscordTimestamp(new Date(l.data.expiresAt), 'R') : localize('staff-management-system', 'ar-indefinite');
-                        return `• **${getActionLabel(l.action)}** (${exp})`;
-                    }).join('\n').slice(0, 1024)
-                    : localize('staff-management-system', 'info-none'),
-                inline: false
-            },
-            {
-                name: localize('staff-management-system', 'ar-status-user-locks'),
-                value: userLocks.length > 0
-                    ? userLocks.map(l => {
-                        const exp = l.data.expiresAt ? dateToDiscordTimestamp(new Date(l.data.expiresAt), 'R') : localize('staff-management-system', 'ar-indefinite');
-                        return `• <@${l.userId}> - **${getActionLabel(l.action)}** (${exp})`;
-                    }).join('\n').slice(0, 1024)
-                    : localize('staff-management-system', 'info-none'),
-                inline: false
-            }
+            { name: localize('staff-management-system', 'ar-status-quarantines'), value: quarantines.length ? quarantines.map(q => `• <@${q.userId}> - ${q.data.reason || 'Manual quarantine'} (${fmtExp(q.data)})`).join('\n').slice(0, 1024) : none },
+            { name: localize('staff-management-system', 'ar-status-server-locks'), value: serverLocks.length ? serverLocks.map(l => `• **${getActionLabel(l.action)}** (${fmtExp(l.data)})`).join('\n').slice(0, 1024) : none },
+            { name: localize('staff-management-system', 'ar-status-user-locks'), value: userLocks.length ? userLocks.map(l => `• <@${l.userId}> - **${getActionLabel(l.action)}** (${fmtExp(l.data)})`).join('\n').slice(0, 1024) : none }
         )
     );
-
     return interaction.editReply({ embeds: [embed.toJSON()] });
 }
 
 async function handleAntiRaidQuarantine(client, interaction, targetUser, reason, durationMinutes = 0) {
-    const allowed = await canManageAntiRaid(client, interaction.guild, interaction.member);
-    if (!allowed) {
+    if (!await canManageAntiRaid(client, interaction.guild, interaction.member)) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-gen-no-perm') });
     }
-    if (!targetUser) {
-        return interaction.editReply({ content: localize('staff-management-system', 'err-gen-no-user') });
-    }
+    if (!targetUser) return interaction.editReply({ content: localize('staff-management-system', 'err-gen-no-user') });
     if (interaction.guild?.ownerId && targetUser.id === interaction.guild.ownerId) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-ar-cannot-quarantine-owner') });
     }
-
     const mins = Math.max(0, parseInt(durationMinutes, 10) || 0);
-    const expiresAt = mins > 0 ? Date.now() + mins * 60 * 1000 : null;
     await setQuarantine(client, targetUser.id, {
         ruleName: 'Manual quarantine',
         action: 'MANUAL',
         triggeredAt: Date.now(),
         triggeredBy: interaction.user.id,
-        expiresAt,
+        expiresAt: mins > 0 ? Date.now() + mins * 60 * 1000 : null,
         reason: reason?.trim() || 'Manual quarantine'
     });
-
     client.logger?.info?.(localize('staff-management-system', 'log-ar-quarantined-manual', {
         admin: interaction.user.tag || interaction.user.id,
         target: targetUser.id,
         duration: formatDurationMinutes(mins)
     }));
-
-    return interaction.editReply({
-        content: localize('staff-management-system', 'succ-ar-quarantined', {
-            user: targetUser.toString(),
-            duration: formatDurationMinutes(mins)
-        })
-    });
+    return interaction.editReply({ content: localize('staff-management-system', 'succ-ar-quarantined', { user: targetUser.toString(), duration: formatDurationMinutes(mins) }) });
 }
 
 async function handleAntiRaidUnquarantine(client, interaction, targetUser, clearLocks = true) {
-    const allowed = await canManageAntiRaid(client, interaction.guild, interaction.member);
-    if (!allowed) {
+    if (!await canManageAntiRaid(client, interaction.guild, interaction.member)) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-gen-no-perm') });
     }
-    if (!targetUser) {
-        return interaction.editReply({ content: localize('staff-management-system', 'err-gen-no-user') });
-    }
+    if (!targetUser) return interaction.editReply({ content: localize('staff-management-system', 'err-gen-no-user') });
 
+    const alertRefs = await collectAlertRefsForQuarantine(client, targetUser.id, clearLocks);
     await clearQuarantine(client, targetUser.id);
-    if (clearLocks) {
-        await clearAllUserLocks(client, targetUser.id);
-    } else {
-        await recordCounterReset(client, 'USER', targetUser.id, ALL_ACTIONS);
-    }
+    if (clearLocks) await clearAllUserLocks(client, targetUser.id);
+    else await recordCounterReset(client, 'USER', targetUser.id, ALL_ACTIONS);
 
-    client.logger?.info?.(localize('staff-management-system', 'log-ar-unquarantined', {
-        admin: interaction.user.tag || interaction.user.id,
-        target: targetUser.id
+    await syncAlertMessages(client, interaction.guild, alertRefs, localize('staff-management-system', 'ar-resolved-unquarantined', {
+        admin: `<@${interaction.user.id}>`,
+        time: dateToDiscordTimestamp(new Date(), 'T')
     }));
-
-    return interaction.editReply({
-        content: localize('staff-management-system', 'succ-ar-unquarantined', {
-            user: targetUser.toString()
-        })
-    });
+    client.logger?.info?.(localize('staff-management-system', 'log-ar-unquarantined', { admin: interaction.user.tag || interaction.user.id, target: targetUser.id }));
+    return interaction.editReply({ content: localize('staff-management-system', 'succ-ar-unquarantined', { user: targetUser.toString() }) });
 }
 
 async function handleAntiRaidUnlock(client, interaction, action, targetUser = null) {
-    const allowed = await canManageAntiRaid(client, interaction.guild, interaction.member);
-    if (!allowed) {
+    if (!await canManageAntiRaid(client, interaction.guild, interaction.member)) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-gen-no-perm') });
     }
-
     const scope = targetUser ? 'USER' : 'SERVER';
+    const alertRefs = await collectAlertRefsForLock(client, scope, targetUser?.id || null, action);
     await clearActionLock(client, scope, targetUser?.id || null, action);
 
+    await syncAlertMessages(client, interaction.guild, alertRefs, localize('staff-management-system', 'ar-resolved-unlocked', {
+        admin: `<@${interaction.user.id}>`,
+        action: action === 'ALL' ? 'all actions' : getActionLabel(action),
+        time: dateToDiscordTimestamp(new Date(), 'T')
+    }));
     client.logger?.info?.(localize('staff-management-system', 'log-ar-unlocked', {
         admin: interaction.user.tag || interaction.user.id,
         scope,
         action: action === 'ALL' ? 'ALL' : getActionLabel(action),
         target: targetUser?.id || 'server'
     }));
-
     return interaction.editReply({
         content: localize('staff-management-system', 'succ-ar-unlocked', {
             action: action === 'ALL' ? 'all actions' : getActionLabel(action),
@@ -1096,88 +1038,56 @@ async function handleAntiRaidUnlock(client, interaction, action, targetUser = nu
     });
 }
 
-function removeClickedButton(message, clickedCustomId) {
-    const firstRow = message?.components?.[0];
-    if (!firstRow) return [];
-    const components = Array.isArray(firstRow.components)
-        ? firstRow.components
-        : (Array.isArray(firstRow.data?.components) ? firstRow.data.components : []);
-    const remaining = components.filter(btn => {
-        const cid = btn?.customId || btn?.data?.custom_id || btn?.custom_id;
-        return cid && cid !== clickedCustomId;
+async function resolveAlertButton(client, interaction, { alertRefs, resolutionLine }) {
+    const components = await computeRemainingAlertButtons(client, interaction.message);
+    const embed = interaction.message?.embeds?.[0] ? EmbedBuilder.from(interaction.message.embeds[0]) : applyFooter(client, new EmbedBuilder());
+    if (components.length === 0) embed.setColor('Green');
+    embed.addFields({ name: localize('staff-management-system', 'ar-field-resolved'), value: resolutionLine, inline: false });
+
+    await interaction.update({ embeds: [embed.toJSON()], components });
+    await syncAlertMessages(client, interaction.guild, alertRefs, resolutionLine, {
+        channelId: interaction.channelId || interaction.message?.channelId,
+        messageId: interaction.message?.id
     });
-    if (remaining.length === 0) return [];
-    return [new ActionRowBuilder().addComponents(remaining.map(b => ButtonBuilder.from(b.data || b))).toJSON()];
 }
 
 async function handleAntiRaidAlertUnquarantineButton(client, interaction, targetUserId) {
-    const allowed = await canManageAntiRaid(client, interaction.guild, interaction.member);
-    if (!allowed) {
-        return interaction.reply({
-            content: localize('staff-management-system', 'err-gen-no-perm'),
-            flags: MessageFlags.Ephemeral
-        });
+    if (!await canManageAntiRaid(client, interaction.guild, interaction.member)) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-perm'), flags: MessageFlags.Ephemeral });
     }
-
+    const alertRefs = await collectAlertRefsForQuarantine(client, targetUserId, true);
     await clearQuarantine(client, targetUserId);
     await clearAllUserLocks(client, targetUserId);
-
-    client.logger?.info?.(localize('staff-management-system', 'log-ar-unquarantined', {
-        admin: interaction.user.tag || interaction.user.id,
-        target: targetUserId
-    }));
-
-    const embed = interaction.message?.embeds?.[0]
-        ? EmbedBuilder.from(interaction.message.embeds[0])
-        : applyFooter(client, new EmbedBuilder());
-    embed.setColor('Green').addFields({
-        name: localize('staff-management-system', 'ar-field-resolved'),
-        value: localize('staff-management-system', 'ar-resolved-unquarantined', {
-            admin: `<@${interaction.user.id}>`,
-            time: dateToDiscordTimestamp(new Date(), 'T')
-        }),
-        inline: false
+    client.logger?.info?.(localize('staff-management-system', 'log-ar-unquarantined', { admin: interaction.user.tag || interaction.user.id, target: targetUserId }));
+    return resolveAlertButton(client, interaction, {
+        alertRefs,
+        resolutionLine: localize('staff-management-system', 'ar-resolved-unquarantined', { admin: `<@${interaction.user.id}>`, time: dateToDiscordTimestamp(new Date(), 'T') })
     });
-
-    const components = removeClickedButton(interaction.message, interaction.customId);
-    await interaction.update({ embeds: [embed.toJSON()], components });
 }
 
 async function handleAntiRaidAlertUnlockButton(client, interaction, encodedAction, scope, targetUserId) {
-    const allowed = await canManageAntiRaid(client, interaction.guild, interaction.member);
-    if (!allowed) {
-        return interaction.reply({
-            content: localize('staff-management-system', 'err-gen-no-perm'),
-            flags: MessageFlags.Ephemeral
-        });
+    if (!await canManageAntiRaid(client, interaction.guild, interaction.member)) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-perm'), flags: MessageFlags.Ephemeral });
     }
-
     const action = decodeActionId(encodedAction);
     const resolvedScope = scope === 'BOTH' ? 'BOTH' : (scope === 'SERVER' ? 'SERVER' : 'USER');
-    await clearActionLock(client, resolvedScope, targetUserId && targetUserId !== '0' ? targetUserId : null, action);
-
+    const resolvedTargetId = targetUserId && targetUserId !== '0' ? targetUserId : null;
+    const alertRefs = await collectAlertRefsForLock(client, resolvedScope, resolvedTargetId, action);
+    await clearActionLock(client, resolvedScope, resolvedTargetId, action);
     client.logger?.info?.(localize('staff-management-system', 'log-ar-unlocked', {
         admin: interaction.user.tag || interaction.user.id,
         scope: resolvedScope,
         action: action === 'ALL' ? 'ALL' : getActionLabel(action),
-        target: targetUserId && targetUserId !== '0' ? targetUserId : 'server'
+        target: resolvedTargetId || 'server'
     }));
-
-    const embed = interaction.message?.embeds?.[0]
-        ? EmbedBuilder.from(interaction.message.embeds[0])
-        : applyFooter(client, new EmbedBuilder());
-    embed.addFields({
-        name: localize('staff-management-system', 'ar-field-resolved'),
-        value: localize('staff-management-system', 'ar-resolved-unlocked', {
+    return resolveAlertButton(client, interaction, {
+        alertRefs,
+        resolutionLine: localize('staff-management-system', 'ar-resolved-unlocked', {
             admin: `<@${interaction.user.id}>`,
             action: action === 'ALL' ? 'all actions' : getActionLabel(action),
             time: dateToDiscordTimestamp(new Date(), 'T')
-        }),
-        inline: false
+        })
     });
-
-    const components = removeClickedButton(interaction.message, interaction.customId);
-    await interaction.update({ embeds: [embed.toJSON()], components });
 }
 
 module.exports = {

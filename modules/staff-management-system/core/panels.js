@@ -20,7 +20,8 @@ const {
     applyFooter,
     buildPaginationRow,
     formatDuration,
-    formatStatusLabel
+    formatStatusLabel,
+    fetchMember
 } = require('./localHelpers');
 
 // ---------- User Panel ----------
@@ -503,7 +504,7 @@ async function generatePanelShifts(client, targetUser) {
 
         let quotaStr = localize('staff-management-system', 'no-quota-configured');
         const guild = client.guilds.cache.get(client.guildID);
-        const member = await guild?.members.fetch(targetUser.id).catch(() => null);
+        const member = await fetchMember(guild, targetUser.id);
 
         if (member && config.enableQuotas && config.quotas) {
             let bestQuota = null;

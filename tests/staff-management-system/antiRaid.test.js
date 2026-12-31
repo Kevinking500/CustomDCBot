@@ -552,4 +552,207 @@ describe('Hierarchy fallback, self-void guard, and manual commands', () => {
         const userLock = await getActiveActionLock(client, 'u-indef', 'TERMINATION');
         expect(userLock.data.expiresAt).toBeNull();
     });
+
+    test('unquarantine command updates alert embed and removes resolved buttons (full & partial)', async () => {
+        const owner = makeMember('owner-1');
+        const atk = makeMember('u-sync');
+        let storedMsg = null;
+        const alertSend = jest.fn(async (payload) => {
+            storedMsg = {
+                id: 'msg-sync-1',
+                channelId: 'c-ar',
+                url: 'https://discord.com/channels/g1/c-ar/msg-sync-1',
+                embeds: payload.embeds,
+                components: payload.components,
+                edit: jest.fn(async (patch) => {
+                    storedMsg.embeds = patch.embeds;
+                    storedMsg.components = patch.components;
+                    return storedMsg;
+                })
+            };
+            return storedMsg;
+        });
+
+        const { client, guild } = makeSetup({
+            rules: [{
+                enabled: true,
+                action: 'PROMOTION',
+                maxActions: 1,
+                timeframeMinutes: 10,
+                scope: 'USER_AND_SERVER',
+                blockDurationMinutes: 60,
+                triggerQuarantine: true,
+                quarantineDurationMinutes: 0,
+                sendAlert: true
+            }],
+            members: [owner, atk],
+            alertSend
+        });
+        // Add messages.fetch to alert channel mock
+        guild.channels.fetch = jest.fn(async (id) => id === 'c-ar'
+            ? {
+                id: 'c-ar',
+                send: alertSend,
+                messages: { fetch: jest.fn(async (mid) => mid === 'msg-sync-1' ? storedMsg : null) }
+            }
+            : null);
+
+        await checkAndRecordAntiRaid(client, { guild, actor: atk.user, action: 'PROMOTION' });
+        await checkAndRecordAntiRaid(client, { guild, actor: atk.user, action: 'PROMOTION' });
+        expect(storedMsg.components[0].components).toHaveLength(2);
+
+        // Partial resolution: unquarantine + clear user locks; SERVER lock stays active
+        const cmdInt = { guild, member: owner, user: owner.user, editReply: jest.fn(async () => {}) };
+        await handleAntiRaidUnquarantine(client, cmdInt, atk.user, true);
+        expect(storedMsg.edit).toHaveBeenCalledTimes(1);
+        expect(storedMsg.components[0].components).toHaveLength(1);
+        expect(storedMsg.components[0].components[0].custom_id).toContain('ar-unl');
+        expect(storedMsg.embeds[0].fields.some(f => f.name.includes('ar-field-resolved'))).toBe(true);
+
+        // Full resolution: unlock server lock -> last button removed & embed turned Green
+        await handleAntiRaidUnlock(client, cmdInt, 'PROMOTION', null);
+        expect(storedMsg.edit).toHaveBeenCalledTimes(2);
+        expect(storedMsg.components).toEqual([]);
+        expect(storedMsg.embeds[0].color).toBe(0x2ECC71);
+    });
+
+    test('unquarantine command with clear-locks fully resolves USER-only alert embed', async () => {
+        const owner = makeMember('owner-1');
+        const atk = makeMember('u-sync2');
+        let storedMsg = null;
+        const alertSend = jest.fn(async (payload) => {
+            storedMsg = {
+                id: 'msg-sync-2',
+                channelId: 'c-ar',
+                url: 'https://discord.com/channels/g1/c-ar/msg-sync-2',
+                embeds: payload.embeds,
+                components: payload.components,
+                edit: jest.fn(async (patch) => {
+                    storedMsg.embeds = patch.embeds;
+                    storedMsg.components = patch.components;
+                    return storedMsg;
+                })
+            };
+            return storedMsg;
+        });
+
+        const { client, guild } = makeSetup({
+            rules: [{
+                enabled: true,
+                action: 'DATA_DELETION',
+                maxActions: 1,
+                timeframeMinutes: 10,
+                scope: 'USER',
+                blockDurationMinutes: 60,
+                triggerQuarantine: true,
+                quarantineDurationMinutes: 0,
+                sendAlert: true
+            }],
+            members: [owner, atk],
+            alertSend
+        });
+        guild.channels.fetch = jest.fn(async (id) => id === 'c-ar'
+            ? {
+                id: 'c-ar',
+                send: alertSend,
+                messages: { fetch: jest.fn(async (mid) => mid === 'msg-sync-2' ? storedMsg : null) }
+            }
+            : null);
+
+        await checkAndRecordAntiRaid(client, { guild, actor: atk.user, action: 'DATA_DELETION' });
+        await checkAndRecordAntiRaid(client, { guild, actor: atk.user, action: 'DATA_DELETION' });
+        expect(storedMsg.components[0].components).toHaveLength(2);
+
+        const cmdInt = { guild, member: owner, user: owner.user, editReply: jest.fn(async () => {}) };
+        await handleAntiRaidUnquarantine(client, cmdInt, atk.user, true);
+        expect(storedMsg.edit).toHaveBeenCalledTimes(1);
+        expect(storedMsg.components).toEqual([]);
+        expect(storedMsg.embeds[0].fields.some(f => f.value.includes('ar-resolved-unquarantined'))).toBe(true);
+    });
+
+    test('two-phase admin DMs send to newly found admins and delete DMs for demoted admins', async () => {
+        const atk = makeMember('atk', { isAdmin: true });
+        const keptAdmin = makeMember('kept', { isAdmin: true });
+        const demotedCached = makeMember('ex-admin', { isAdmin: true });
+        const missedAdmin = makeMember('new-admin', { isAdmin: true });
+
+        const keptDelete = jest.fn(async () => {});
+        const exDelete = jest.fn(async () => {});
+        keptAdmin.user.send = jest.fn(async () => ({ delete: keptDelete }));
+        demotedCached.user.send = jest.fn(async () => ({ delete: exDelete }));
+
+        const { client, guild } = makeSetup({
+            rules: [{
+                enabled: true,
+                action: 'TERMINATION',
+                maxActions: 1,
+                timeframeMinutes: 10,
+                scope: 'USER',
+                blockDurationMinutes: 60,
+                triggerQuarantine: true,
+                quarantineDurationMinutes: 0,
+                sendAlert: true
+            }],
+            members: [atk, keptAdmin, demotedCached]
+        });
+
+        let resolveFresh;
+        guild.members.fetch = jest.fn(() => new Promise(res => { resolveFresh = res; }));
+
+        await checkAndRecordAntiRaid(client, { guild, actor: atk.user, action: 'TERMINATION' });
+        await checkAndRecordAntiRaid(client, { guild, actor: atk.user, action: 'TERMINATION' });
+
+        // Phase 1 finished immediately using cache without waiting for guild.members.fetch()
+        expect(keptAdmin.user.send).toHaveBeenCalledTimes(1);
+        expect(demotedCached.user.send).toHaveBeenCalledTimes(1);
+        expect(missedAdmin.user.send).not.toHaveBeenCalled();
+        expect(atk.user.send).not.toHaveBeenCalled();
+
+        // Phase 2 resolves: ex-admin lost Administrator, new-admin appeared
+        const demotedFresh = makeMember('ex-admin', { isAdmin: false });
+        resolveFresh(new Map([
+            ['atk', atk],
+            ['kept', keptAdmin],
+            ['ex-admin', demotedFresh],
+            ['new-admin', missedAdmin]
+        ]));
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(missedAdmin.user.send).toHaveBeenCalledTimes(1);
+        expect(exDelete).toHaveBeenCalledTimes(1);
+        expect(keptDelete).not.toHaveBeenCalled();
+        expect(atk.user.send).not.toHaveBeenCalled();
+    });
+
+    test('failed fresh member fetch does not delete already-sent admin DMs', async () => {
+        const atk = makeMember('atk', { isAdmin: true });
+        const cachedAdmin = makeMember('admin-1', { isAdmin: true });
+        const deleteSpy = jest.fn(async () => {});
+        cachedAdmin.user.send = jest.fn(async () => ({ delete: deleteSpy }));
+
+        const { client, guild } = makeSetup({
+            rules: [{
+                enabled: true,
+                action: 'TERMINATION',
+                maxActions: 1,
+                timeframeMinutes: 10,
+                scope: 'USER',
+                blockDurationMinutes: 60,
+                triggerQuarantine: true,
+                quarantineDurationMinutes: 0,
+                sendAlert: true
+            }],
+            members: [atk, cachedAdmin]
+        });
+        guild.members.fetch = jest.fn(async () => { throw new Error('gateway timeout'); });
+
+        await checkAndRecordAntiRaid(client, { guild, actor: atk.user, action: 'TERMINATION' });
+        await checkAndRecordAntiRaid(client, { guild, actor: atk.user, action: 'TERMINATION' });
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(cachedAdmin.user.send).toHaveBeenCalledTimes(1);
+        expect(deleteSpy).not.toHaveBeenCalled();
+    });
 });

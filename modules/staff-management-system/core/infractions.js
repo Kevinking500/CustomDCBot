@@ -13,7 +13,12 @@ const {
     parseDurationToDays,
     applyFooter,
     checkStaffPermissions,
-    buildPaginationRow
+    buildPaginationRow,
+    fetchMember,
+    fetchChannel,
+    prepareEmbedTemplate,
+    logWarn,
+    logError
 } = require('./localHelpers');
 const {
     isHierarchySafeguardEnabled,
@@ -26,9 +31,7 @@ const {
 function checkHierarchySafeguard(config, issuerMember, targetMember) {
     if (config?.enableHierarchySafeguard === false) return true;
     if (issuerMember?.permissions?.has?.('Administrator')) return true;
-    const issuerPos = issuerMember?.roles?.highest?.position ?? 0;
-    const targetPos = targetMember?.roles?.highest?.position ?? 0;
-    return targetPos < issuerPos;
+    return (targetMember?.roles?.highest?.position ?? 0) < (issuerMember?.roles?.highest?.position ?? 0);
 }
 
 function getTerminationBasePosition(guild, generalConfig, config) {
@@ -40,53 +43,91 @@ function getTerminationBasePosition(guild, generalConfig, config) {
     let lowestPos = null;
     for (const roleId of staffRoles) {
         const role = guild?.roles?.cache?.get(roleId);
-        if (role && (lowestPos === null || role.position < lowestPos)) {
-            lowestPos = role.position;
-        }
+        if (role && (lowestPos === null || role.position < lowestPos)) lowestPos = role.position;
     }
     return lowestPos;
 }
 
+function buildPlaceholders(targetMember, issuerUser, extra) {
+    const avatarOpts = { dynamic: true, format: 'png', size: 1024 };
+    return {
+        '%user%': targetMember.user.toString(),
+        '%user-avatar%': targetMember.user.displayAvatarURL(avatarOpts) || '',
+        '%issuer-mention%': issuerUser.toString(),
+        '%issuer-name%': issuerUser.username,
+        '%issuer-avatar%': issuerUser.displayAvatarURL(avatarOpts) || '',
+        ...extra
+    };
+}
+
+async function sendCaseLogAndDm(client, guild, { config, record, channelTemplate, dmTemplate, placeholders, targetMember, dmFailKey, context }) {
+    const tasks = [];
+    const channelId = getSafeChannelId(config.infractionLogChannel);
+    if (channelId) {
+        tasks.push((async () => {
+            const channel = await fetchChannel(guild, channelId);
+            if (!channel?.send) return;
+            const msgOpts = await embedTypeUntrusted(prepareEmbedTemplate(channelTemplate), placeholders, ['%reason%']);
+            if (msgOpts?.content?.trim() === '') delete msgOpts.content;
+            if (msgOpts?.embeds?.length > 0) {
+                const parsedEmbed = EmbedBuilder.from(msgOpts.embeds[0]);
+                applyFooter(client, parsedEmbed);
+                msgOpts.embeds[0] = parsedEmbed.toJSON();
+            }
+            const sentMsg = await channel.send(msgOpts).catch(e => {
+                logError(client, `sending ${context} log message`, e);
+                return null;
+            });
+            if (sentMsg) await record.update({ messageUrl: sentMsg.url });
+        })());
+    }
+
+    if (config.dmInfractedUser && dmTemplate) {
+        tasks.push((async () => {
+            const dmOpts = await embedTypeV2(prepareEmbedTemplate(dmTemplate), placeholders);
+            if (dmOpts?.content?.trim() === '') delete dmOpts.content;
+            if (!dmOpts) return;
+            try {
+                await targetMember.user.send(dmOpts);
+            } catch (e) {
+                client.logger.warn(localize('staff-management-system', dmFailKey, {
+                    user: targetMember.user.tag,
+                    error: e.message
+                }));
+            }
+        })());
+    }
+
+    await Promise.all(tasks);
+}
+
 // ---------- Infractions ----------
 async function issueInfraction(client, interaction, targetMember, type, reason, expiryInput) {
-    await interaction.deferReply({ephemeral: true});
+    await interaction.deferReply({ ephemeral: true });
     const config = getConfig(client, 'infractions');
     if (!config?.enableInfractions) return interaction.editReply({
-        content: localize('staff-management-system', 'err-feat-disabled', {feature: 'Infractions'})
+        content: localize('staff-management-system', 'err-feat-disabled', { feature: 'Infractions' })
     });
 
     const generalConfig = getConfig(client, 'configuration');
-    const canInfract = checkStaffPermissions(interaction.member, generalConfig, 'supervisor');
-    if (!canInfract) return interaction.editReply({
+    if (!checkStaffPermissions(interaction.member, generalConfig, 'supervisor')) return interaction.editReply({
         content: localize('staff-management-system', 'err-gen-no-perm')
     });
-
-    if (targetMember.id === interaction.user.id) {
-        return interaction.editReply({
-            content: localize('staff-management-system', 'err-self-infract')
-        });
-    }
-
-    if (type.toLowerCase() === 'suspension') {
-        return interaction.editReply({
-            content: localize('staff-management-system', 'err-use-susp')
-        });
-    }
-
+    if (targetMember.id === interaction.user.id) return interaction.editReply({
+        content: localize('staff-management-system', 'err-self-infract')
+    });
+    if (type.toLowerCase() === 'suspension') return interaction.editReply({
+        content: localize('staff-management-system', 'err-use-susp')
+    });
     if (!checkHierarchySafeguard({ enableHierarchySafeguard: isHierarchySafeguardEnabled(client) }, interaction.member, targetMember)) {
-        return interaction.editReply({
-            content: localize('staff-management-system', 'err-inf-hierarchy')
-        });
+        return interaction.editReply({ content: localize('staff-management-system', 'err-inf-hierarchy') });
     }
 
     const isAutoTermination = Boolean(config.enableAutoTermination) && type.toLowerCase() === 'termination';
-
     let expiresAt = null;
     if (!isAutoTermination && expiryInput) {
         const days = parseDurationToDays(expiryInput);
-        if (!days) return interaction.editReply({
-            content: localize('staff-management-system', 'err-inv-dur')
-        });
+        if (!days) return interaction.editReply({ content: localize('staff-management-system', 'err-inv-dur') });
         expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
     }
 
@@ -98,30 +139,35 @@ async function issueInfraction(client, interaction, targetMember, type, reason, 
             ? `Automated termination issued to <@${targetMember.id}>`
             : `Issued ${type} to <@${targetMember.id}>`
     });
-    if (!arCheck.allowed) {
-        return interaction.editReply({ content: arCheck.message });
-    }
+    if (!arCheck.allowed) return interaction.editReply({ content: arCheck.message });
 
     let removedRoleCount = 0;
+    const preTasks = [];
     if (isAutoTermination) {
         const basePosition = getTerminationBasePosition(interaction.guild, generalConfig, config);
         if (basePosition !== null) {
             const rolesToRemove = targetMember.roles.cache
                 .filter(r => r.position >= basePosition && r.id !== interaction.guild.id && !r.managed)
                 .map(r => r.id);
-
             if (rolesToRemove.length > 0) {
-                try {
-                    await targetMember.roles.remove(rolesToRemove);
-                    removedRoleCount = rolesToRemove.length;
-                } catch (e) {
-                    client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                        context: `removing terminated roles for ${targetMember.user.tag}`,
-                        error: e.message
-                    }));
-                }
+                preTasks.push(
+                    targetMember.roles.remove(rolesToRemove)
+                        .then(() => { removedRoleCount = rolesToRemove.length; })
+                        .catch(e => logWarn(client, `removing terminated roles for ${targetMember.user.tag}`, e))
+                );
             }
         }
+    }
+
+    const recordPromise = client.models['staff-management-system']['Infraction'].create({
+        userId: targetMember.id,
+        issuerId: interaction.user.id,
+        type, reason, expiresAt,
+        active: true
+    });
+    const [record] = await Promise.all([recordPromise, ...preTasks]);
+
+    if (isAutoTermination) {
         client.logger?.info?.(localize('staff-management-system', 'log-auto-term', {
             issuer: interaction.user.tag || interaction.user.id,
             count: removedRoleCount,
@@ -129,79 +175,23 @@ async function issueInfraction(client, interaction, targetMember, type, reason, 
         }));
     }
 
-    const record = await client.models['staff-management-system']['Infraction'].create({
-        userId: targetMember.id,
-        issuerId: interaction.user.id,
-        type, reason, expiresAt,
-        active: true
-    });
-
-    const placeholders = {
-        '%user%': targetMember.user.toString(),
-        '%user-avatar%': targetMember.user.displayAvatarURL({
-            dynamic: true,
-            format: 'png',
-            size: 1024
-        }) || '',
-        '%issuer-mention%': interaction.user.toString(),
-        '%issuer-name%': interaction.user.username,
-        '%issuer-avatar%': interaction.user.displayAvatarURL({
-            dynamic: true,
-            format: 'png',
-            size: 1024
-        }) || '',
+    const placeholders = buildPlaceholders(targetMember, interaction.user, {
         '%type%': type,
         '%reason%': reason,
         '%case-id%': record.caseId.toString(),
-        '%end-date%': expiresAt
-            ? dateToDiscordTimestamp(expiresAt, 'F')
-            : localize('staff-management-system', 'label-never')
-    };
+        '%end-date%': expiresAt ? dateToDiscordTimestamp(expiresAt, 'F') : localize('staff-management-system', 'label-never')
+    });
 
-    const channelId = getSafeChannelId(config.infractionLogChannel);
-    if (channelId) {
-        const channel = await interaction.guild.channels.fetch(channelId).catch(() => null);
-        if (channel) {
-            const template = config.infractionMessage;
-
-            if (template && template.embeds && !template._schema) template._schema = 'v3';
-            const msgOpts = await embedTypeUntrusted(template, placeholders, ['%reason%']);
-            if (msgOpts?.content?.trim() === '') delete msgOpts.content;
-
-            if (msgOpts?.embeds?.length > 0) {
-                const parsedEmbed = EmbedBuilder.from(msgOpts.embeds[0]);
-                applyFooter(client, parsedEmbed);
-                msgOpts.embeds[0] = parsedEmbed.toJSON();
-            }
-
-            const sentMsg = await channel.send(msgOpts).catch(e => {
-                client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-                    context: 'sending infraction log message',
-                    error: e.message
-                }));
-                return null;
-            });
-            if (sentMsg) await record.update({ messageUrl: sentMsg.url });
-        }
-    }
-
-    if (config.dmInfractedUser && config.infractionDmMessage) {
-        const dmTemplate = config.infractionDmMessage;
-        if (dmTemplate && dmTemplate.embeds && !dmTemplate._schema) dmTemplate._schema = 'v3';
-        const dmOpts = await embedTypeV2(dmTemplate, placeholders);
-        if (dmOpts?.content?.trim() === '') delete dmOpts.content;
-
-        if (dmOpts) {
-            try {
-                await targetMember.user.send(dmOpts);
-            } catch (e) {
-                client.logger.warn(localize('staff-management-system', 'log-infract-dm-fail', {
-                    user: targetMember.user.tag,
-                    error: e.message
-                }));
-            }
-        }
-    }
+    await sendCaseLogAndDm(client, interaction.guild, {
+        config,
+        record,
+        channelTemplate: config.infractionMessage,
+        dmTemplate: config.infractionDmMessage,
+        placeholders,
+        targetMember,
+        dmFailKey: 'log-infract-dm-fail',
+        context: 'infraction'
+    });
 
     let replyContent = localize('staff-management-system', 'succ-infract', {
         type,
@@ -209,54 +199,35 @@ async function issueInfraction(client, interaction, targetMember, type, reason, 
         user: targetMember.user.tag
     });
     if (isAutoTermination) {
-        replyContent += '\n' + localize('staff-management-system', 'succ-term-roles', {
-            count: removedRoleCount
-        });
+        replyContent += '\n' + localize('staff-management-system', 'succ-term-roles', { count: removedRoleCount });
     }
-
-    await interaction.editReply({
-        content: replyContent
-    });
+    await interaction.editReply({ content: replyContent });
 }
 
 // ---------- Suspensions ----------
 async function issueSuspension(client, interaction, targetMember, durationInput, reason) {
-    await interaction.deferReply({ephemeral: true});
+    await interaction.deferReply({ ephemeral: true });
     const config = getConfig(client, 'infractions');
     if (!config?.enableInfractions) return interaction.editReply({
-        content: localize('staff-management-system', 'err-feat-disabled', {
-            feature: 'Infractions'
-        })
+        content: localize('staff-management-system', 'err-feat-disabled', { feature: 'Infractions' })
     });
-
     if (!config?.enableSuspensions) return interaction.editReply({
-        content: localize('staff-management-system', 'err-feat-disabled', {
-            feature: 'Suspensions'
-        })
+        content: localize('staff-management-system', 'err-feat-disabled', { feature: 'Suspensions' })
     });
 
     const generalConfig = getConfig(client, 'configuration');
-    const canSuspend = checkStaffPermissions(interaction.member, generalConfig, 'supervisor');
-    if (!canSuspend) return interaction.editReply({
+    if (!checkStaffPermissions(interaction.member, generalConfig, 'supervisor')) return interaction.editReply({
         content: localize('staff-management-system', 'err-gen-no-perm')
     });
-
-    if (targetMember.id === interaction.user.id) {
-        return interaction.editReply({
-            content: localize('staff-management-system', 'err-self-infract')
-        });
-    }
-
+    if (targetMember.id === interaction.user.id) return interaction.editReply({
+        content: localize('staff-management-system', 'err-self-infract')
+    });
     if (!checkHierarchySafeguard({ enableHierarchySafeguard: isHierarchySafeguardEnabled(client) }, interaction.member, targetMember)) {
-        return interaction.editReply({
-            content: localize('staff-management-system', 'err-inf-hierarchy')
-        });
+        return interaction.editReply({ content: localize('staff-management-system', 'err-inf-hierarchy') });
     }
 
     const durationDays = parseDurationToDays(durationInput);
-    if (!durationDays) return interaction.editReply({
-        content: localize('staff-management-system', 'err-inv-dur')
-    });
+    if (!durationDays) return interaction.editReply({ content: localize('staff-management-system', 'err-inv-dur') });
 
     const expiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000);
     const durationString = `${durationDays} ${localize('staff-management-system', 'label-days')}`;
@@ -267,9 +238,7 @@ async function issueSuspension(client, interaction, targetMember, durationInput,
         targetId: targetMember.id,
         summary: `Suspended <@${targetMember.id}> for ${durationString}`
     });
-    if (!arCheck.allowed) {
-        return interaction.editReply({ content: arCheck.message });
-    }
+    if (!arCheck.allowed) return interaction.editReply({ content: arCheck.message });
 
     let rolesToRemove = [];
     const hierarchyRole = interaction.guild.roles.cache.get(config.suspensionHierarchyRole);
@@ -277,100 +246,52 @@ async function issueSuspension(client, interaction, targetMember, durationInput,
         rolesToRemove = targetMember.roles.cache
             .filter(r => r.position >= hierarchyRole.position && r.id !== interaction.guild.id && !r.managed)
             .map(r => r.id);
+    }
 
+    const roleTask = (async () => {
         if (rolesToRemove.length) {
-            await targetMember.roles.remove(rolesToRemove).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                context: `removing suspended roles for ${targetMember.user.tag}`,
-                error: e.message
-            })));
+            await targetMember.roles.remove(rolesToRemove)
+                .catch(e => logWarn(client, `removing suspended roles for ${targetMember.user.tag}`, e));
         }
-    }
+        if (config.suspensionRole) {
+            await targetMember.roles.add(config.suspensionRole)
+                .catch(e => logWarn(client, `adding suspension role for ${targetMember.user.tag}`, e));
+        }
+    })();
 
-    await client.models['staff-management-system']['StaffProfile'].upsert({
-        userId: targetMember.id,
-        isSuspended: true,
-        suspendedRoles: JSON.stringify(rolesToRemove)
-    });
-    if (config.suspensionRole) {
-        await targetMember.roles.add(config.suspensionRole).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-            context: `adding suspension role for ${targetMember.user.tag}`,
-            error: e.message
-        })));
-    }
+    const [, , record] = await Promise.all([
+        roleTask,
+        client.models['staff-management-system']['StaffProfile'].upsert({
+            userId: targetMember.id,
+            isSuspended: true,
+            suspendedRoles: JSON.stringify(rolesToRemove)
+        }),
+        client.models['staff-management-system']['Infraction'].create({
+            userId: targetMember.id,
+            issuerId: interaction.user.id,
+            type: 'Suspension',
+            reason, durationDays, expiresAt,
+            active: true
+        })
+    ]);
 
-    const record = await client.models['staff-management-system']['Infraction'].create({
-        userId: targetMember.id,
-        issuerId: interaction.user.id,
-        type: 'Suspension',
-        reason, durationDays, expiresAt,
-        active: true
-    });
-
-    const placeholders = {
-        '%user%': targetMember.user.toString(),
-        '%user-avatar%': targetMember.user.displayAvatarURL({
-            dynamic: true,
-            format: 'png',
-            size: 1024
-        }) || '',
-        '%issuer-mention%': interaction.user.toString(),
-        '%issuer-name%': interaction.user.username,
-        '%issuer-avatar%': interaction.user.displayAvatarURL({
-            dynamic: true,
-            format: 'png',
-            size: 1024
-        }) || '',
+    const placeholders = buildPlaceholders(targetMember, interaction.user, {
         '%duration%': durationString,
         '%reason%': reason,
         '%case-id%': record.caseId.toString(),
         '%end-date%': dateToDiscordTimestamp(expiresAt, 'F')
-    };
+    });
 
-    const channelId = getSafeChannelId(config.infractionLogChannel);
-    if (channelId) {
-        const channel = await interaction.guild.channels.fetch(channelId).catch(() => null);
-        if (channel) {
-            const template = config.suspensionMessage;
-
-            if (template && template.embeds && !template._schema) template._schema = 'v3';
-            const msgOpts = await embedTypeUntrusted(template, placeholders, ['%reason%']);
-            if (msgOpts?.content?.trim() === '') delete msgOpts.content;
-
-            if (msgOpts?.embeds?.length > 0) {
-                const parsedEmbed = EmbedBuilder.from(msgOpts.embeds[0]);
-                applyFooter(client, parsedEmbed);
-                msgOpts.embeds[0] = parsedEmbed.toJSON();
-            }
-
-            const sentMsg = await channel.send(msgOpts).catch(e => {
-                client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-                    context: 'sending suspension log message',
-                    error: e.message
-                }));
-                return null;
-            });
-            if (sentMsg) await record.update({ messageUrl: sentMsg.url });
-        }
-    }
-
-    if (config.dmInfractedUser && config.suspensionDmMessage) {
-        const dmTemplate = config.suspensionDmMessage;
-
-        if (dmTemplate && dmTemplate.embeds && !dmTemplate._schema) dmTemplate._schema = 'v3';
-        const dmOpts = await embedTypeV2(dmTemplate, placeholders);
-        if (dmOpts?.content?.trim() === '') delete dmOpts.content;
-
-        if (dmOpts) {
-            try {
-                await targetMember.user.send(dmOpts);
-            } catch (e) {
-                client.logger.warn(localize('staff-management-system', 'log-susp-dm-fail', {
-                    user: targetMember.user.tag,
-                    error: e.message
-                }));
-            }
-        }
-    }
+    await sendCaseLogAndDm(client, interaction.guild, {
+        config,
+        record,
+        channelTemplate: config.suspensionMessage,
+        dmTemplate: config.suspensionDmMessage,
+        placeholders,
+        targetMember,
+        dmFailKey: 'log-susp-dm-fail',
+        context: 'suspension'
+    });
 
     await interaction.editReply({
         content: localize('staff-management-system', 'succ-susp', {
@@ -384,25 +305,15 @@ async function issueSuspension(client, interaction, targetMember, durationInput,
 async function resolveInfractionReference(client, reference) {
     const Infraction = client.models['staff-management-system']['Infraction'];
     const value = reference?.trim();
-
     if (!value) return null;
-
-    if ((/^\d+$/).test(value)) {
-        return await Infraction.findByPk(parseInt(value, 10));
-    }
+    if ((/^\d+$/).test(value)) return Infraction.findByPk(parseInt(value, 10));
 
     try {
         const parsed = new URL(value);
-        const validHosts = ['discord.com', 'canary.discord.com', 'ptb.discord.com'];
-
-        if (!validHosts.includes(parsed.hostname)) return null;
-
+        if (!['discord.com', 'canary.discord.com', 'ptb.discord.com'].includes(parsed.hostname)) return null;
         const parts = parsed.pathname.split('/').filter(Boolean);
         if (parts.length !== 4 || parts[0] !== 'channels') return null;
-
-        return await Infraction.findOne({
-            where: {messageUrl: value}
-        });
+        return Infraction.findOne({ where: { messageUrl: value } });
     } catch (e) {
         return null;
     }
@@ -410,35 +321,24 @@ async function resolveInfractionReference(client, reference) {
 
 // ----- Infractions voiding -----
 async function voidInfraction(client, interaction, reference) {
-    await interaction.deferReply({ephemeral: true});
+    await interaction.deferReply({ ephemeral: true });
     const config = getConfig(client, 'infractions');
     if (!config?.enableInfractions) return interaction.editReply({
-        content: localize('staff-management-system', 'err-feat-disabled', {
-            feature: 'Infractions'
-        })
+        content: localize('staff-management-system', 'err-feat-disabled', { feature: 'Infractions' })
     });
-
-    const canManage = checkStaffPermissions(interaction.member, getConfig(client, 'configuration'), 'supervisor');
-    if (!canManage) return interaction.editReply({
+    if (!checkStaffPermissions(interaction.member, getConfig(client, 'configuration'), 'supervisor')) return interaction.editReply({
         content: localize('staff-management-system', 'err-gen-no-perm')
     });
 
     const record = await resolveInfractionReference(client, reference);
-    if (!record) {
-        return interaction.editReply({
-            content: localize('staff-management-system', 'err-no-case-ref', {reference})
-        });
-    }
-    if (!record.active) {
-        return interaction.editReply({
-            content: localize('staff-management-system', 'err-case-inact', {caseId: record.caseId})
-        });
-    }
-
+    if (!record) return interaction.editReply({
+        content: localize('staff-management-system', 'err-no-case-ref', { reference })
+    });
+    if (!record.active) return interaction.editReply({
+        content: localize('staff-management-system', 'err-case-inact', { caseId: record.caseId })
+    });
     if (record.userId === interaction.user.id && isSelfVoidBlocked(client) && !isExemptUser(client, interaction.guild, interaction.user.id)) {
-        return interaction.editReply({
-            content: localize('staff-management-system', 'err-ar-self-void')
-        });
+        return interaction.editReply({ content: localize('staff-management-system', 'err-ar-self-void') });
     }
 
     const arCheck = await checkAndRecordAntiRaid(client, {
@@ -447,18 +347,15 @@ async function voidInfraction(client, interaction, reference) {
         targetId: record.userId,
         summary: `Voided case #${record.caseId} (${record.type}) for <@${record.userId}>`
     });
-    if (!arCheck.allowed) {
-        return interaction.editReply({ content: arCheck.message });
-    }
+    if (!arCheck.allowed) return interaction.editReply({ content: arCheck.message });
 
     if (record.type.toLowerCase() === 'suspension') {
         const Profile = client.models['staff-management-system']['StaffProfile'];
-        const profile = await Profile.findOne({
-            where: {userId: record.userId}
-        });
-        const member = await interaction.guild.members.fetch(record.userId).catch(() => null);
-
-        if (member && profile && profile.isSuspended) {
+        const [profile, member] = await Promise.all([
+            Profile.findOne({ where: { userId: record.userId } }),
+            fetchMember(interaction.guild, record.userId)
+        ]);
+        if (member && profile?.isSuspended) {
             try {
                 const rolesToRestore = JSON.parse(profile.suspendedRoles || '[]');
                 if (rolesToRestore.length > 0) await member.roles.add(rolesToRestore);
@@ -466,7 +363,7 @@ async function voidInfraction(client, interaction, reference) {
                 await profile.update({ isSuspended: false, suspendedRoles: JSON.stringify([]) });
             } catch (e) {
                 return interaction.editReply({
-                    content: localize('staff-management-system', 'succ-void-fail', {caseId: record.caseId})
+                    content: localize('staff-management-system', 'succ-void-fail', { caseId: record.caseId })
                 });
             }
         }

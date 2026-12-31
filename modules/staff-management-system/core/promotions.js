@@ -22,7 +22,11 @@ const {
     applyFooter,
     checkStaffPermissions,
     buildPaginationRow,
-    formatStatusLabel
+    formatStatusLabel,
+    fetchChannel,
+    fetchMember,
+    fetchUser,
+    prepareEmbedTemplate
 } = require('./localHelpers');
 const { checkAndRecordAntiRaid } = require('./antiRaid');
 
@@ -30,11 +34,8 @@ const { checkAndRecordAntiRaid } = require('./antiRaid');
 function canApprovePromotion(member, generalConfig, config) {
     if (!member) return false;
     const tier = config?.promotionApprovalTier || 'Management';
-    if (tier === 'Administrator') {
-        return Boolean(member.permissions?.has?.('Administrator'));
-    }
-    const level = tier === 'Supervisor' ? 'supervisor' : 'management';
-    return checkStaffPermissions(member, generalConfig, level);
+    if (tier === 'Administrator') return Boolean(member.permissions?.has?.('Administrator'));
+    return checkStaffPermissions(member, generalConfig, tier === 'Supervisor' ? 'supervisor' : 'management');
 }
 
 function shouldRequireApproval(issuerMember, generalConfig, config) {
@@ -42,11 +43,8 @@ function shouldRequireApproval(issuerMember, generalConfig, config) {
     const exemptUsers = Array.isArray(config.promotionApprovalExemptUsers) ? config.promotionApprovalExemptUsers : [];
     if (exemptUsers.includes(issuerMember?.id)) return false;
     const exemptRoles = Array.isArray(config.promotionApprovalExemptRoles) ? config.promotionApprovalExemptRoles : [];
-    if (exemptRoles.length > 0 && issuerMember?.roles?.cache?.some(r => exemptRoles.includes(r.id))) {
-        return false;
-    }
-    if (canApprovePromotion(issuerMember, generalConfig, config)) return false;
-    return true;
+    if (exemptRoles.length > 0 && issuerMember?.roles?.cache?.some(r => exemptRoles.includes(r.id))) return false;
+    return !canApprovePromotion(issuerMember, generalConfig, config);
 }
 
 async function finalizePromotion(client, guild, targetMember, newRole, issuerUser, record, channelOverride) {
@@ -63,6 +61,7 @@ async function finalizePromotion(client, guild, targetMember, newRole, issuerUse
         }
     }
 
+    const avatarOpts = { dynamic: true, format: 'png', size: 1024 };
     const placeholders = {
         '%user-mention%': targetMember.user.toString(),
         '%new-role-name%': newRole.name,
@@ -70,66 +69,36 @@ async function finalizePromotion(client, guild, targetMember, newRole, issuerUse
         '%promoter-mention%': issuerUser.toString(),
         '%promoter-name%': issuerUser.username,
         '%reason%': record.reason,
-        '%user-avatar%': targetMember.user.displayAvatarURL({
-            dynamic: true,
-            format: 'png',
-            size: 1024
-        }) || '',
-        '%promoter-avatar%': issuerUser.displayAvatarURL({
-            dynamic: true,
-            format: 'png',
-            size: 1024
-        }) || ''
+        '%user-avatar%': targetMember.user.displayAvatarURL(avatarOpts) || '',
+        '%promoter-avatar%': issuerUser.displayAvatarURL(avatarOpts) || ''
     };
 
-    const targetChannelId = channelOverride
-        ? channelOverride.id
-        : getSafeChannelId(config.promotionsChannel);
-
+    const tasks = [];
+    const targetChannelId = channelOverride ? channelOverride.id : getSafeChannelId(config.promotionsChannel);
     if (targetChannelId) {
-        const channel = await guild.channels.fetch(targetChannelId).catch(() => null);
-        if (channel) {
-            let embedTemplate = config.promotionMessage;
-            if (typeof embedTemplate === 'string') {
-                try {
-                    embedTemplate = JSON.parse(embedTemplate);
-                } catch (e) {
-                }
-            } else if (typeof embedTemplate === 'object' && embedTemplate !== null) {
-                embedTemplate = JSON.parse(JSON.stringify(embedTemplate));
-            }
-
-            if (embedTemplate && embedTemplate.embeds && !embedTemplate._schema) embedTemplate._schema = 'v3';
-            const msgOpts = await embedTypeUntrusted(embedTemplate, placeholders, ['%reason%']);
+        tasks.push((async () => {
+            const channel = await fetchChannel(guild, targetChannelId);
+            if (!channel?.send) return;
+            const msgOpts = await embedTypeUntrusted(prepareEmbedTemplate(config.promotionMessage), placeholders, ['%reason%']);
             if (msgOpts?.content?.trim() === '') delete msgOpts.content;
-
-            if (msgOpts?.embeds && msgOpts.embeds.length > 0) {
+            if (msgOpts?.embeds?.length > 0) {
                 const parsedEmbed = EmbedBuilder.from(msgOpts.embeds[0]);
                 applyFooter(client, parsedEmbed);
                 msgOpts.embeds[0] = parsedEmbed.toJSON();
             }
-
-            const sentMessage = await channel
-                .send(msgOpts)
-                .catch(e => {
-                    client.logger.error(localize('staff-management-system', 'log-promo-msg-error', {
-                        e: e.message
-                    }));
-                    return null;
-                });
-
+            const sentMessage = await channel.send(msgOpts).catch(e => {
+                client.logger.error(localize('staff-management-system', 'log-promo-msg-error', { e: e.message }));
+                return null;
+            });
             if (sentMessage) await record.update({ messageUrl: sentMessage.url });
-        }
+        })());
     }
 
     if (config.dmPromotedUser && config.promotionDmMessage) {
-        const dmTemplate = config.promotionDmMessage;
-
-        if (dmTemplate && dmTemplate.embeds && !dmTemplate._schema) dmTemplate._schema = 'v3';
-        const dmOpts = await embedTypeV2(dmTemplate, placeholders);
-        if (dmOpts?.content?.trim() === '') delete dmOpts.content;
-
-        if (dmOpts) {
+        tasks.push((async () => {
+            const dmOpts = await embedTypeV2(prepareEmbedTemplate(config.promotionDmMessage), placeholders);
+            if (dmOpts?.content?.trim() === '') delete dmOpts.content;
+            if (!dmOpts) return;
             try {
                 await targetMember.user.send(dmOpts);
             } catch (e) {
@@ -138,9 +107,10 @@ async function finalizePromotion(client, guild, targetMember, newRole, issuerUse
                     error: e.message
                 }));
             }
-        }
+        })());
     }
 
+    await Promise.all(tasks);
     return null;
 }
 
@@ -194,7 +164,7 @@ async function promoteUser(client, interaction, targetMember, newRole, reason) {
             || getSafeChannelId(generalConfig?.generalLogChannel);
 
         if (approvalChannelId) {
-            const approvalChannel = await interaction.guild.channels.fetch(approvalChannelId).catch(() => null);
+            const approvalChannel = await fetchChannel(interaction.guild, approvalChannelId);
             if (approvalChannel) {
                 const embed = applyFooter(client, new EmbedBuilder()
                     .setTitle(localize('staff-management-system', 'prom-appr-title', { id: record.id }))
@@ -309,7 +279,7 @@ async function handlePromotionApproveButton(client, interaction, recordId) {
         });
     }
 
-    const targetMember = await interaction.guild.members.fetch(record.userId).catch(() => null);
+    const targetMember = await fetchMember(interaction.guild, record.userId);
     if (!targetMember) {
         return interaction.reply({
             content: localize('staff-management-system', 'err-gen-no-user'),
@@ -341,12 +311,12 @@ async function handlePromotionApproveButton(client, interaction, recordId) {
 
     await interaction.deferUpdate();
 
-    const issuerUser = await client.users.fetch(record.issuerId).catch(() => ({
+    const issuerUser = await fetchUser(client, record.issuerId) || {
         id: record.issuerId,
         username: record.issuerId,
         toString: () => `<@${record.issuerId}>`,
         displayAvatarURL: () => ''
-    }));
+    };
 
     const finalizeError = await finalizePromotion(
         client,

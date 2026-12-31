@@ -14,7 +14,12 @@ const {
 } = require('discord.js');
 const { embedTypeV2 } = require('../../../src/functions/helpers');
 const { localize } = require('../../../src/functions/localize');
-const { canViewRecordsOf } = require('./localHelpers');
+const {
+    canViewRecordsOf,
+    checkStaffPermissions,
+    fetchMember
+} = require('./localHelpers');
+const { checkAndRecordAntiRaid } = require('./antiRaid');
 
 function buildProfileActionsRow(userId, reviewDmsEnabled, reviewsEnabled) {
     const options = [
@@ -60,71 +65,38 @@ async function handleProfileView(client, interaction, targetUser) {
     if (!canViewRecordsOf(interaction, user, client)) return interaction.editReply({
         content: localize('staff-management-system', 'err-gen-no-perm')
     });
-    const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+    const member = await fetchMember(interaction.guild, user.id);
     if (!member) return interaction.editReply({
         content: localize('staff-management-system', 'err-no-mem')
     });
 
-    const restrictToStaff = config.onlyAllowStaffProfile !== false;
-    if (restrictToStaff) {
+    if (config.onlyAllowStaffProfile !== false) {
         const generalConfig = client.configurations['staff-management-system']['configuration'] || {};
-
-        const staffRoles = Array.isArray(generalConfig.staffRoles)
-            ? generalConfig.staffRoles
-            : (generalConfig.staffRoles
-                ? [generalConfig.staffRoles]
-                : []
-            );
-        const supRoles = Array.isArray(generalConfig.supervisorRoles)
-            ? generalConfig.supervisorRoles
-            : (generalConfig.supervisorRoles
-                ? [generalConfig.supervisorRoles]
-                : []
-            );
-        const mgmtRoles = Array.isArray(generalConfig.managementRoles)
-            ? generalConfig.managementRoles
-            : (generalConfig.managementRoles
-                ? [generalConfig.managementRoles]
-                : []
-            );
-
-        const allStaffRoles = [...staffRoles, ...supRoles, ...mgmtRoles];
-        const isAdmin = member.permissions.has('Administrator');
-        const isStaff = allStaffRoles.length > 0 && member.roles.cache.some(r => allStaffRoles.includes(r.id));
-
-        if (!isAdmin && !isStaff) {
-            if (user.id === interaction.user.id) {
-                return interaction.editReply({
-                    content: localize('staff-management-system', 'err-prof-no-own')
-                });
-            } else {
-                return interaction.editReply({
-                    content: localize('staff-management-system', 'err-prof-no-tgt')
-                });
-            }
+        if (!checkStaffPermissions(member, generalConfig, 'staff')) {
+            return interaction.editReply({
+                content: localize('staff-management-system', user.id === interaction.user.id ? 'err-prof-no-own' : 'err-prof-no-tgt')
+            });
         }
     }
 
     const Profile = client.models['staff-management-system']['StaffProfile'];
     const Review = client.models['staff-management-system']['StaffReview'];
 
-    const [profile] = await Profile.findOrCreate({
-        where: {userId: user.id}
-    });
-
     const reviewsConfig = client.configurations['staff-management-system']['reviews'];
     const reviewsEnabled = Boolean(reviewsConfig && reviewsConfig.enableReviews);
 
+    const [[profile], allReviews] = await Promise.all([
+        Profile.findOrCreate({ where: { userId: user.id } }),
+        reviewsEnabled
+            ? Review.findAll({ where: { targetId: user.id }, attributes: ['stars'] })
+            : Promise.resolve([])
+    ]);
+
     let ratingDisplay = localize('staff-management-system', 'rev-dis-text');
     if (reviewsEnabled) {
-        let avgRatingText = localize('staff-management-system', 'rev-no-rate');
-        const allReviews = await Review.findAll({
-            where: {targetId: user.id},
-            attributes: ['stars']
-        });
-        if (allReviews.length > 0) {
-            avgRatingText = (allReviews.reduce((a, b) => a + b.stars, 0) / allReviews.length).toFixed(1);
-        }
+        const avgRatingText = allReviews.length > 0
+            ? (allReviews.reduce((a, b) => a + b.stars, 0) / allReviews.length).toFixed(1)
+            : localize('staff-management-system', 'rev-no-rate');
         ratingDisplay = `⭐ ${avgRatingText}`;
     }
 
@@ -143,14 +115,11 @@ async function handleProfileView(client, interaction, targetUser) {
     if (profile.activityStatus === 'LOA') statusLines.push(localize('staff-management-system', 'stat-prof-loa'));
     if (profile.activityStatus === 'RA') statusLines.push(localize('staff-management-system', 'stat-prof-ra'));
 
-    const introText = profile.customIntro || localize('staff-management-system', 'prof-no-intro');
-    const nicknameText = profile.customNickname || user.username;
-
     const placeholders = {
         '%user-mention%': user.toString(),
         '%username%': user.username,
-        '%nickname%': nicknameText,
-        '%intro%': introText,
+        '%nickname%': profile.customNickname || user.username,
+        '%intro%': profile.customIntro || localize('staff-management-system', 'prof-no-intro'),
         '%status%': statusLines.join('\n'),
         '%rating%': ratingDisplay,
         '%avatar%': user.displayAvatarURL({
@@ -160,9 +129,7 @@ async function handleProfileView(client, interaction, targetUser) {
         }) || ''
     };
 
-    const embedTemplate = config.profileEmbedMessage;
-    const msgOpts = await embedTypeV2(embedTemplate, placeholders);
-
+    const msgOpts = await embedTypeV2(config.profileEmbedMessage, placeholders);
     if (!msgOpts) {
         return interaction.editReply({
             content: localize('staff-management-system', 'err-prof-empty')
@@ -185,39 +152,9 @@ async function handleProfileEdit(client, interaction) {
         flags: MessageFlags.Ephemeral
     });
 
-    const restrictToStaff = config.onlyAllowStaffProfile !== false;
-    if (restrictToStaff) {
+    if (config.onlyAllowStaffProfile !== false) {
         const generalConfig = client.configurations['staff-management-system']['configuration'] || {};
-
-        const staffRoles = Array.isArray(generalConfig.staffRoles)
-            ? generalConfig.staffRoles
-            : (generalConfig.staffRoles
-                ? [generalConfig.staffRoles]
-                : []
-            );
-        const supRoles = Array.isArray(generalConfig.supervisorRoles)
-            ? generalConfig.supervisorRoles
-            : (generalConfig.supervisorRoles
-                ? [generalConfig.supervisorRoles]
-                : []
-            );
-        const mgmtRoles = Array.isArray(generalConfig.managementRoles)
-            ? generalConfig.managementRoles
-            : (generalConfig.managementRoles
-                ? [generalConfig.managementRoles]
-                : []
-            );
-
-        const allStaffRoles = [
-            ...staffRoles,
-            ...supRoles,
-            ...mgmtRoles
-        ];
-
-        const isAdmin = interaction.member.permissions.has('Administrator');
-        const hasStaffRole = allStaffRoles.length > 0 && interaction.member.roles.cache.some(r => allStaffRoles.includes(r.id));
-
-        if (!isAdmin && !hasStaffRole) {
+        if (!checkStaffPermissions(interaction.member, generalConfig, 'staff')) {
             return interaction.reply({
                 content: localize('staff-management-system', 'err-prof-perm'),
                 flags: MessageFlags.Ephemeral
@@ -293,33 +230,13 @@ async function handleProfileAdminWipe(client, interaction, targetUser) {
         });
     }
 
-    const mRoles = Array.isArray(generalConfig.managementRoles)
-        ? generalConfig.managementRoles
-        : (generalConfig.managementRoles
-            ? [generalConfig.managementRoles]
-            : []
-        );
-    const sRoles = Array.isArray(generalConfig.supervisorRoles)
-        ? generalConfig.supervisorRoles
-        : (generalConfig.supervisorRoles
-            ? [generalConfig.supervisorRoles]
-            : []
-        );
-
-    const requiredRoles = profilesConfig.managePermission === 'Management'
-        ? mRoles
-        : [...sRoles, ...mRoles];
-
-    const isAdmin = interaction.member.permissions.has('Administrator');
-    const hasRequiredRole = requiredRoles.length > 0 && interaction.member.roles.cache.some(r => requiredRoles.includes(r.id));
-
-    if (!isAdmin && !hasRequiredRole) {
+    const requiredLevel = profilesConfig.managePermission === 'Management' ? 'management' : 'supervisor';
+    if (!checkStaffPermissions(interaction.member, generalConfig, requiredLevel)) {
         return interaction.editReply({
             content: localize('staff-management-system', 'err-no-perm')
         });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'PROFILE_WIPE',

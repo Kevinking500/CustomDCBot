@@ -246,3 +246,121 @@ describe('formatStatusLabel', () => {
         expect(formatStatusLabel('SOME_CUSTOM_STATUS')).toBe('Some Custom Status');
     });
 });
+
+describe('cache-first Discord lookup helpers', () => {
+    const {
+        fetchMember,
+        fetchChannel,
+        fetchUser,
+        getAdminMembers,
+        prepareEmbedTemplate,
+        getConfirmModalStrings
+    } = require('../../modules/staff-management-system/core/localHelpers');
+
+    test('fetchMember returns cached member without calling fetch', async () => {
+        const cached = { id: 'u1' };
+        const fetch = jest.fn();
+        const guild = { members: { cache: new Map([['u1', cached]]), fetch } };
+        expect(await fetchMember(guild, 'u1')).toBe(cached);
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    test('fetchMember fetches on cache miss and returns null on error', async () => {
+        const fetched = { id: 'u2' };
+        const guild = { members: { cache: new Map(), fetch: jest.fn().mockResolvedValue(fetched) } };
+        expect(await fetchMember(guild, 'u2')).toBe(fetched);
+        expect(guild.members.fetch).toHaveBeenCalledWith('u2');
+
+        const failingGuild = { members: { cache: new Map(), fetch: jest.fn().mockRejectedValue(new Error('nope')) } };
+        expect(await fetchMember(failingGuild, 'u3')).toBeNull();
+    });
+
+    test('fetchChannel returns cached channel before fetching', async () => {
+        const cached = { id: 'c1' };
+        const fetch = jest.fn();
+        const guild = { channels: { cache: new Map([['c1', cached]]), fetch } };
+        expect(await fetchChannel(guild, 'c1')).toBe(cached);
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    test('fetchUser returns cached user before fetching', async () => {
+        const cached = { id: 'u1' };
+        const fetch = jest.fn();
+        const client = { users: { cache: new Map([['u1', cached]]), fetch } };
+        expect(await fetchUser(client, 'u1')).toBe(cached);
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    test('getAdminMembers uses cache when populated and skips bots', async () => {
+        const admin = { id: 'a1', user: { bot: false }, permissions: { has: p => p === 'Administrator' } };
+        const botAdmin = { id: 'b1', user: { bot: true }, permissions: { has: p => p === 'Administrator' } };
+        const regular = { id: 'r1', user: { bot: false }, permissions: { has: () => false } };
+        const fetch = jest.fn();
+        const guild = {
+            members: {
+                cache: new Map([['a1', admin], ['b1', botAdmin], ['r1', regular]]),
+                fetch
+            }
+        };
+        expect(await getAdminMembers(guild)).toEqual([admin]);
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    test('getAdminMembers falls back to full fetch when cache has fewer than 2 entries', async () => {
+        const admin = { id: 'a1', user: { bot: false }, permissions: { has: p => p === 'Administrator' } };
+        const fetched = new Map([['a1', admin]]);
+        const fetch = jest.fn().mockResolvedValue(fetched);
+        const guild = { members: { cache: new Map(), fetch } };
+        expect(await getAdminMembers(guild)).toEqual([admin]);
+        expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    test('prepareEmbedTemplate adds _schema v3 without mutating the original object', () => {
+        const original = { embeds: [{ title: 'Hello' }] };
+        const prepared = prepareEmbedTemplate(original);
+        expect(prepared._schema).toBe('v3');
+        expect(original._schema).toBeUndefined();
+        expect(prepareEmbedTemplate(null)).toBeNull();
+    });
+
+    test('getConfirmModalStrings returns phrase and label strings', () => {
+        const res = getConfirmModalStrings();
+        expect(res.phrase).toContain('del-conf-phrase');
+        expect(res.label).toContain('mod-del-lbl');
+    });
+
+    test('fetchFreshAdminMembers shares in-flight requests and caches fresh results', async () => {
+        const { fetchFreshAdminMembers } = require('../../modules/staff-management-system/core/localHelpers');
+        const admin = { id: 'a1', user: { bot: false }, permissions: { has: p => p === 'Administrator' } };
+        let resolveFetch;
+        const fetch = jest.fn(() => new Promise(res => { resolveFetch = res; }));
+        const guild = { members: { cache: new Map(), fetch } };
+
+        const p1 = fetchFreshAdminMembers(guild, 30000);
+        const p2 = fetchFreshAdminMembers(guild, 30000);
+        resolveFetch(new Map([['a1', admin]]));
+
+        const [r1, r2] = await Promise.all([p1, p2]);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(r1).toEqual([admin]);
+        expect(r2).toEqual([admin]);
+
+        // Reuses cached fresh result inside TTL
+        const r3 = await fetchFreshAdminMembers(guild, 30000);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(r3).toEqual([admin]);
+    });
+
+    test('fetchFreshAdminMembers returns null on fetch failure and does not cache the failure', async () => {
+        const { fetchFreshAdminMembers } = require('../../modules/staff-management-system/core/localHelpers');
+        const admin = { id: 'a2', user: { bot: false }, permissions: { has: p => p === 'Administrator' } };
+        const fetch = jest.fn()
+            .mockRejectedValueOnce(new Error('gateway timeout'))
+            .mockResolvedValueOnce(new Map([['a2', admin]]));
+        const guild = { members: { cache: new Map(), fetch } };
+
+        expect(await fetchFreshAdminMembers(guild, 30000)).toBeNull();
+        expect(await fetchFreshAdminMembers(guild, 30000)).toEqual([admin]);
+        expect(fetch).toHaveBeenCalledTimes(2);
+    });
+});

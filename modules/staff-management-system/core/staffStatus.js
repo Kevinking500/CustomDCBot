@@ -33,8 +33,13 @@ const {
     formatStatusLabel,
     buildPaginationRow,
     applyFooter,
-    checkStaffPermissions
+    checkStaffPermissions,
+    fetchMember,
+    fetchChannel,
+    fetchUser,
+    prepareEmbedTemplate
 } = require('./localHelpers');
+const { checkAndRecordAntiRaid } = require('./antiRaid');
 
 const ACTIVE_DB_STATUSES = ['ACTIVE', 'APPROVED'];
 const OPEN_DB_STATUSES = ['PENDING', 'SCHEDULED', 'ACTIVE', 'APPROVED'];
@@ -147,7 +152,7 @@ async function sendExpiryReminderDm(client, request) {
     const statusConfig = getConfig(client, 'status');
     if (!statusConfig?.enableExpiryReminder || !statusConfig?.expiryReminderMessage) return;
 
-    const user = await client.users.fetch(request.userId).catch(() => null);
+    const user = await fetchUser(client, request.userId);
     if (!user) return;
 
     const label = request.type === 'LOA' ? 'LoA' : 'RA';
@@ -163,9 +168,7 @@ async function sendExpiryReminderDm(client, request) {
         '%note%': formatNote(request.note)
     };
 
-    const template = statusConfig.expiryReminderMessage;
-    if (template && template.embeds && !template._schema) template._schema = 'v3';
-    const msgOpts = await embedTypeUntrusted(template, placeholders, ['%reason%', '%note%'], client);
+    const msgOpts = await embedTypeUntrusted(prepareEmbedTemplate(statusConfig.expiryReminderMessage), placeholders, ['%reason%', '%note%'], client);
     if (!msgOpts) return;
     if (msgOpts.content?.trim() === '') delete msgOpts.content;
 
@@ -190,11 +193,11 @@ async function logStatusChange(client, type, action, data) {
     if (!channelId) return;
 
     const guild = client.guilds.cache.get(client.guildID);
-    const channel = guild ? await guild.channels.fetch(channelId).catch(() => null) : null;
+    const channel = await fetchChannel(guild, channelId);
     if (!channel) return;
 
     const label = type === 'LOA' ? 'LoA' : 'RA';
-    const targetUserObj = data.targetUser || await client.users.fetch(data.userId).catch(() => null);
+    const targetUserObj = data.targetUser || await fetchUser(client, data.userId);
     const mention = targetUserObj ? targetUserObj.toString() : `<@${data.userId}>`;
     const username = targetUserObj ? targetUserObj.username : data.userId;
 
@@ -284,8 +287,8 @@ async function updateStatusBoard(client, type) {
 
     const guild = client.guilds.cache.get(client.guildID);
     const channel = guild
-        ? await guild.channels.fetch(channelId).catch(() => null)
-        : await client.channels?.fetch?.(channelId).catch(() => null);
+        ? await fetchChannel(guild, channelId)
+        : (client.channels?.cache?.get?.(channelId) || await client.channels?.fetch?.(channelId).catch(() => null));
     if (!channel) return;
 
     const meta = getStatusMeta(type);
@@ -324,8 +327,7 @@ async function updateStatusBoard(client, type) {
         let listText = listLines.length ? listLines.join('\n') : localize('staff-management-system', 'info-none');
         if (listText.length > 3500) listText = `${listText.slice(0, 3490)}\n...`;
 
-        const template = type === 'LOA' ? statusConfig.loaBoardMessage : statusConfig.raBoardMessage;
-        if (template && template.embeds && !template._schema) template._schema = 'v3';
+        const template = prepareEmbedTemplate(type === 'LOA' ? statusConfig.loaBoardMessage : statusConfig.raBoardMessage);
         const msgOpts = (await embedTypeV2(template, {
             '%list%': listText,
             '%count%': String(activeRows.length),
@@ -354,8 +356,10 @@ async function updateStatusBoard(client, type) {
 }
 
 async function updateAllStatusBoards(client) {
-    await updateStatusBoard(client, 'LOA');
-    await updateStatusBoard(client, 'RA');
+    await Promise.all([
+        updateStatusBoard(client, 'LOA'),
+        updateStatusBoard(client, 'RA')
+    ]);
 }
 
 // ---------- Lifecycle transitions & scheduling ----------
@@ -363,60 +367,63 @@ async function activateStatusRequest(client, request, opts = {}) {
     const statusConfig = getConfig(client, 'status') || {};
     const roleId = statusConfig[request.type === 'LOA' ? 'loaRole' : 'raRole'];
 
-    if (request.status !== 'ACTIVE') await request.update({ status: 'ACTIVE' });
-
     const StaffProfile = client.models['staff-management-system']['StaffProfile'];
-    if (StaffProfile?.upsert) {
-        await StaffProfile.upsert({ userId: request.userId, activityStatus: request.type });
-    }
+    await Promise.all([
+        request.status !== 'ACTIVE' ? request.update({ status: 'ACTIVE' }) : Promise.resolve(),
+        StaffProfile?.upsert ? StaffProfile.upsert({ userId: request.userId, activityStatus: request.type }) : Promise.resolve()
+    ]);
 
-    let member = opts.member || null;
-    if (!member) {
-        const guild = client.guilds.cache.get(client.guildID);
-        member = guild ? await guild.members.fetch(request.userId).catch(() => null) : null;
-    }
+    const member = opts.member || await fetchMember(client.guilds.cache.get(client.guildID), request.userId);
     if (member && roleId) await member.roles.add(roleId).catch(() => {});
 
     scheduleStatusReminder(client, request);
     scheduleStatusExpiry(client, request);
 
-    await logStatusChange(client, request.type, 'start', {
-        userId: request.userId,
-        targetUser: opts.user || member?.user,
-        startDate: request.startDate,
-        endDate: request.endDate,
-        reason: request.reason,
-        note: request.note,
-        approverId: opts.approverId !== undefined ? opts.approverId : request.approverId
-    });
-    await updateStatusBoard(client, request.type);
+    await Promise.all([
+        logStatusChange(client, request.type, 'start', {
+            userId: request.userId,
+            targetUser: opts.user || member?.user,
+            startDate: request.startDate,
+            endDate: request.endDate,
+            reason: request.reason,
+            note: request.note,
+            approverId: opts.approverId !== undefined ? opts.approverId : request.approverId
+        }),
+        updateStatusBoard(client, request.type)
+    ]);
     return member;
 }
 
 async function expireStatusRequest(client, req) {
     cancelStatusJobs(req.id);
-    await req.update({ status: 'EXPIRED' });
-    await client.models['staff-management-system']['StaffProfile'].update(
-        { activityStatus: 'ACTIVE' },
-        { where: { userId: req.userId } }
-    );
+    const [, , member] = await Promise.all([
+        req.update({ status: 'EXPIRED' }),
+        client.models['staff-management-system']['StaffProfile'].update(
+            { activityStatus: 'ACTIVE' },
+            { where: { userId: req.userId } }
+        ),
+        fetchMember(client.guilds.cache.get(client.guildID), req.userId)
+    ]);
 
-    const member = await client.guilds.cache.get(client.guildID)?.members.fetch(req.userId).catch(() => null);
+    const sideTasks = [
+        logStatusChange(client, req.type, 'end', {
+            userId: req.userId,
+            startDate: req.startDate,
+            reason: localize('staff-management-system', 'status-expired-auto'),
+            reqReason: req.reason,
+            note: req.note
+        }),
+        updateStatusBoard(client, req.type)
+    ];
+
     if (member) {
         const roleKey = req.type === 'LOA' ? 'loaRole' : 'raRole';
         const roleId = getConfig(client, 'status')?.[roleKey];
-        if (roleId) await member.roles.remove(roleId).catch(() => {});
-        await sendStatusDm(member.user, req.type, 'ended');
+        if (roleId) sideTasks.push(member.roles.remove(roleId).catch(() => {}));
+        sideTasks.push(sendStatusDm(member.user, req.type, 'ended'));
     }
 
-    await logStatusChange(client, req.type, 'end', {
-        userId: req.userId,
-        startDate: req.startDate,
-        reason: localize('staff-management-system', 'status-expired-auto'),
-        reqReason: req.reason,
-        note: req.note
-    });
-    await updateStatusBoard(client, req.type);
+    await Promise.all(sideTasks);
 }
 
 function scheduleStatusStart(client, request) {
@@ -547,7 +554,7 @@ async function handleStatusRequest(client, interaction, type, durationInput, rea
 
     const logChannelId = getSafeChannelId(config.statusLogChannel);
     if (logChannelId && needsApproval) {
-        const channel = await interaction.guild.channels.fetch(logChannelId).catch(() => null);
+        const channel = await fetchChannel(interaction.guild, logChannelId);
         if (channel) {
             const embed = new EmbedBuilder()
                 .setTitle(localize('staff-management-system', 'status-request-title', { type }))
@@ -829,7 +836,6 @@ async function handleStatusEndSubmit(client, interaction, type) {
         return interaction.followUp({ content: localize('staff-management-system', 'err-stat-inact', { label: meta.label }), flags: MessageFlags.Ephemeral });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'STATUS_ADMIN_ACTION',
@@ -841,27 +847,32 @@ async function handleStatusEndSubmit(client, interaction, type) {
     }
 
     const reason = interaction.fields.getTextInputValue('end_reason');
-    const member = await interaction.guild.members.fetch(request.userId).catch(() => null);
-    if (member && getConfig(client, 'status')[meta.roleKey]) {
-        await member.roles.remove(getConfig(client, 'status')[meta.roleKey]).catch(() => {});
-    }
-
     cancelStatusJobs(request.id);
-    await request.update({ status: 'ENDED_EARLY', endDate: new Date() });
-    await client.models['staff-management-system']['StaffProfile'].update(
-        { activityStatus: 'ACTIVE' },
-        { where: { userId: request.userId } }
-    );
+    const [member] = await Promise.all([
+        fetchMember(interaction.guild, request.userId),
+        request.update({ status: 'ENDED_EARLY', endDate: new Date() }),
+        client.models['staff-management-system']['StaffProfile'].update(
+            { activityStatus: 'ACTIVE' },
+            { where: { userId: request.userId } }
+        )
+    ]);
 
-    if (member) await sendStatusDm(member.user, type, 'ended_early', { ender: interaction.user.tag, reason });
-    await logStatusChange(client, type, 'end', {
-        userId: request.userId,
-        startDate: request.startDate,
-        reason,
-        reqReason: request.reason,
-        note: request.note
-    });
-    await updateStatusBoard(client, type);
+    const sideTasks = [
+        logStatusChange(client, type, 'end', {
+            userId: request.userId,
+            startDate: request.startDate,
+            reason,
+            reqReason: request.reason,
+            note: request.note
+        }),
+        updateStatusBoard(client, type)
+    ];
+    if (member) {
+        const roleId = getConfig(client, 'status')[meta.roleKey];
+        if (roleId) sideTasks.push(member.roles.remove(roleId).catch(() => {}));
+        sideTasks.push(sendStatusDm(member.user, type, 'ended_early', { ender: interaction.user.tag, reason }));
+    }
+    await Promise.all(sideTasks);
 
     const updatedEmbed = EmbedBuilder.from(interaction.message.embeds[0])
         .setColor('Grey')
@@ -911,28 +922,29 @@ async function applyExtension(client, request, days, reason, executor) {
 
     scheduleStatusReminder(client, request);
     scheduleStatusExpiry(client, request);
-    await updateStatusBoard(client, request.type);
 
-    const guild = client.guilds.cache.get(client.guildID);
-    const member = guild ? await guild.members.fetch(request.userId).catch(() => null) : null;
-    if (member) {
-        await sendStatusDm(member.user, request.type, 'extended', {
-            extender: executor.tag,
-            days,
-            endDate: newEndDate,
-            reason
-        });
-    }
-    await logStatusChange(client, request.type, 'adjusted', {
-        userId: request.userId,
-        executorId: executor.id,
-        changesText: localize('staff-management-system', 'status-adjusted-log', {
-            label: meta.label,
-            newEnd: dateToDiscordTimestamp(newEndDate, 'F'),
-            oldEnd: dateToDiscordTimestamp(oldEndDate, 'F'),
-            reason
+    const member = await fetchMember(client.guilds.cache.get(client.guildID), request.userId);
+    await Promise.all([
+        updateStatusBoard(client, request.type),
+        member
+            ? sendStatusDm(member.user, request.type, 'extended', {
+                extender: executor.tag,
+                days,
+                endDate: newEndDate,
+                reason
+            })
+            : Promise.resolve(),
+        logStatusChange(client, request.type, 'adjusted', {
+            userId: request.userId,
+            executorId: executor.id,
+            changesText: localize('staff-management-system', 'status-adjusted-log', {
+                label: meta.label,
+                newEnd: dateToDiscordTimestamp(newEndDate, 'F'),
+                oldEnd: dateToDiscordTimestamp(oldEndDate, 'F'),
+                reason
+            })
         })
-    });
+    ]);
     return newEndDate;
 }
 
@@ -948,7 +960,6 @@ async function handleStatusExtendSubmit(client, interaction, type) {
         return interaction.followUp({ content: localize('staff-management-system', 'err-stat-inact', { label: meta.label }), flags: MessageFlags.Ephemeral });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'STATUS_ADMIN_ACTION',
@@ -1028,7 +1039,7 @@ async function generateStatusHistoryResponse(client, targetUser, page = 1, type)
 
 async function handleStatusHistPage(client, interaction, type) {
     const parts = interaction.customId.split('_');
-    const targetUser = await client.users.fetch(parts[2]).catch(() => null);
+    const targetUser = await fetchUser(client, parts[2]);
     if (!targetUser) {
         return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-user'), flags: MessageFlags.Ephemeral });
     }
@@ -1060,7 +1071,6 @@ async function handleStatusApproveButton(client, interaction, requestId) {
         return interaction.reply({ content: localize('staff-management-system', 'err-req-expired'), flags: MessageFlags.Ephemeral });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'STATUS_ADMIN_ACTION',
@@ -1080,7 +1090,7 @@ async function handleStatusApproveButton(client, interaction, requestId) {
         scheduleStatusStart(client, request);
         scheduleStatusExpiry(client, request);
 
-        const member = await interaction.guild.members.fetch(request.userId).catch(() => null);
+        const member = await fetchMember(interaction.guild, request.userId);
         if (member) {
             await sendStatusDm(member.user, request.type, 'scheduled', {
                 approver: interaction.user.tag,
@@ -1140,7 +1150,6 @@ async function handleStatusDenySubmit(client, interaction, requestId) {
         return interaction.reply({ content: localize('staff-management-system', 'err-req-hndl', { status: formatStatusLabel(request.status) }), flags: MessageFlags.Ephemeral });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'STATUS_ADMIN_ACTION',
@@ -1151,8 +1160,10 @@ async function handleStatusDenySubmit(client, interaction, requestId) {
         return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
     }
 
-    await request.update({ status: 'DENIED', approverId: interaction.user.id, rejectionReason: reason });
-    const member = await interaction.guild.members.fetch(request.userId).catch(() => null);
+    const [, member] = await Promise.all([
+        request.update({ status: 'DENIED', approverId: interaction.user.id, rejectionReason: reason }),
+        fetchMember(interaction.guild, request.userId)
+    ]);
     if (member) await sendStatusDm(member.user, request.type, 'denied', { denier: interaction.user.tag, reason });
 
     const embed = EmbedBuilder.from(interaction.message.embeds[0])
@@ -1185,7 +1196,7 @@ async function handleRequestCancel(client, interaction) {
     if (request.logMessageId) {
         const logChanId = request.logChannelId || getSafeChannelId(getConfig(client, 'status')?.statusLogChannel);
         const guild = client.guilds.cache.get(client.guildID);
-        const logChan = guild && logChanId ? await guild.channels.fetch(logChanId).catch(() => null) : null;
+        const logChan = await fetchChannel(guild, logChanId);
         const logMsg = logChan ? await logChan.messages.fetch(request.logMessageId).catch(() => null) : null;
         if (logMsg && logMsg.embeds?.[0]) {
             const cancelledEmbed = EmbedBuilder.from(logMsg.embeds[0])
@@ -1282,7 +1293,7 @@ async function handleUserExtendSubmit(client, interaction) {
 
     const logChannelId = getSafeChannelId(statusConfig.statusLogChannel);
     if (logChannelId) {
-        const channel = await interaction.guild.channels.fetch(logChannelId).catch(() => null);
+        const channel = await fetchChannel(interaction.guild, logChannelId);
         if (channel) {
             const embed = applyFooter(client, new EmbedBuilder()
                 .setTitle(localize('staff-management-system', 'ext-request-title', { label: meta.label }))
@@ -1322,7 +1333,6 @@ async function handleExtensionApprove(client, interaction) {
         return interaction.reply({ content: localize('staff-management-system', 'err-stat-inact', { label: getStatusMeta(request.type).label }), flags: MessageFlags.Ephemeral });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'STATUS_ADMIN_ACTION',
@@ -1365,7 +1375,6 @@ async function handleExtensionDenySubmit(client, interaction) {
     const request = await client.models['staff-management-system']['LoaRequest'].findByPk(requestId);
     if (!request) return interaction.reply({ content: localize('staff-management-system', 'err-no-req'), flags: MessageFlags.Ephemeral });
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'STATUS_ADMIN_ACTION',
@@ -1377,7 +1386,7 @@ async function handleExtensionDenySubmit(client, interaction) {
     }
 
     const reason = interaction.fields.getTextInputValue('reason');
-    const member = await interaction.guild.members.fetch(request.userId).catch(() => null);
+    const member = await fetchMember(interaction.guild, request.userId);
     if (member) await sendStatusDm(member.user, request.type, 'ext_denied', { denier: interaction.user.tag, reason });
 
     const embed = EmbedBuilder.from(interaction.message.embeds[0])

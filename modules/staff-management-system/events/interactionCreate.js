@@ -3,7 +3,9 @@ const {
     checkStaffPermissions,
     applyFooter,
     canViewRecordsOf,
-    formatFriendlyDiscordError
+    formatFriendlyDiscordError,
+    fetchUser,
+    getConfirmModalStrings
 } = require('../core/localHelpers');
 const {
     generateReviewHistoryResponse,
@@ -213,7 +215,7 @@ module.exports.run = async (client, interaction) => {
         if (action === 'rev-page') {
             if (await rejectUnlessMayView(client, interaction, parts[2])) return;
             await interaction.deferUpdate();
-            const targetUser = await client.users.fetch(parts[2]).catch(() => null);
+            const targetUser = await fetchUser(client, parts[2]);
             if (!targetUser) return interaction.followUp({
                 content: localize('staff-management-system', 'err-gen-no-user'),
                 flags: MessageFlags.Ephemeral
@@ -246,7 +248,7 @@ module.exports.run = async (client, interaction) => {
         if (action === 'prom-hist') {
             if (await rejectUnlessMayView(client, interaction, parts[2])) return;
             await interaction.deferUpdate();
-            const targetUser = await client.users.fetch(parts[2]).catch(() => null);
+            const targetUser = await fetchUser(client, parts[2]);
             if (!targetUser) return interaction.followUp({
                 content: localize('staff-management-system', 'err-gen-no-user'),
                 flags: MessageFlags.Ephemeral
@@ -261,7 +263,7 @@ module.exports.run = async (client, interaction) => {
         if (action === 'inf-hist') {
             if (await rejectUnlessMayView(client, interaction, parts[2])) return;
             await interaction.deferUpdate();
-            const targetUser = await client.users.fetch(parts[2]).catch(() => null);
+            const targetUser = await fetchUser(client, parts[2]);
             if (!targetUser) return interaction.followUp({
                 content: localize('staff-management-system', 'err-gen-no-user'),
                 flags: MessageFlags.Ephemeral
@@ -277,7 +279,7 @@ module.exports.run = async (client, interaction) => {
             const targetId = interaction.customId.split('_')[2];
             if (await rejectUnlessMayView(client, interaction, targetId)) return;
             await interaction.deferUpdate();
-            const targetUser = await client.users.fetch(targetId).catch(() => null);
+            const targetUser = await fetchUser(client, targetId);
             if (!targetUser) return interaction.followUp({
                 content: localize('staff-management-system', 'err-gen-no-user'),
                 flags: MessageFlags.Ephemeral
@@ -303,7 +305,7 @@ module.exports.run = async (client, interaction) => {
             const selection = interaction.values[0];
 
             if (selection === 'back') {
-                const targetUser = await client.users.fetch(targetId).catch(() => null);
+                const targetUser = await fetchUser(client, targetId);
                 if (!targetUser) return interaction.reply({
                     content: localize('staff-management-system', 'err-gen-no-user'),
                     flags: MessageFlags.Ephemeral
@@ -323,19 +325,10 @@ module.exports.run = async (client, interaction) => {
                 });
             }
 
-            let confirmPhrase = localize('staff-management-system', 'del-conf-phrase');
-            if (confirmPhrase.length > 100) {
-                confirmPhrase = localize('staff-management-system', 'fallback-conf-phrase');
-            }
-            let delModalLabel = localize('staff-management-system', 'mod-del-lbl');
-            if (delModalLabel.length > 45) {
-                delModalLabel = localize('staff-management-system', 'fallback-del-lbl');
-            }
-            const delModalTitle = localize('staff-management-system', 'mod-del-title');
-
+            const { phrase: confirmPhrase, label: delModalLabel } = getConfirmModalStrings();
             const modal = new ModalBuilder()
                 .setCustomId(`staff-mgmt_del-confirm_${targetId}_${selection}`)
-                .setTitle(delModalTitle);
+                .setTitle(localize('staff-management-system', 'mod-del-title'));
             modal.addComponents(
                 new ActionRowBuilder().addComponents(
                     new TextInputBuilder()
@@ -364,11 +357,7 @@ module.exports.run = async (client, interaction) => {
             const targetId = parts[2];
             const selection = parts.slice(3).join('_');
 
-            let confirmPhrase = localize('staff-management-system', 'del-conf-phrase');
-            if (confirmPhrase.length > 100) {
-                confirmPhrase = localize('staff-management-system', 'fallback-conf-phrase');
-            }
-
+            const { phrase: confirmPhrase } = getConfirmModalStrings();
             if (interaction.fields.getTextInputValue('confirm').trim() !== confirmPhrase) {
                 return interaction.editReply({
                     content: localize('staff-management-system', 'err-conf-fail')
@@ -467,7 +456,7 @@ module.exports.run = async (client, interaction) => {
                             admin: btnInt.user.id
                         }));
 
-                        const targetUser = await client.users.fetch(targetId).catch(() => null);
+                        const targetUser = await fetchUser(client, targetId);
                         if (targetUser) {
                             const payload = await generateUserPanel(client, targetUser);
                             await interaction.message.edit(payload).catch(()=>{});
@@ -510,7 +499,7 @@ module.exports.run = async (client, interaction) => {
                 target: targetId,
                 admin: interaction.user.id
             }));
-            const targetUser = await client.users.fetch(targetId).catch(() => null);
+            const targetUser = await fetchUser(client, targetId);
             if (targetUser) {
                 const payload = await generateUserPanel(client, targetUser);
                 await interaction.message.edit(payload).catch(()=>{});
@@ -528,7 +517,7 @@ module.exports.run = async (client, interaction) => {
             const page = parseInt(parts[3], 10);
             if (await rejectUnlessMayView(client, interaction, targetId)) return;
 
-            const targetUser = await client.users.fetch(targetId).catch(() => null);
+            const targetUser = await fetchUser(client, targetId);
             if (!targetUser) return interaction.reply({
                 content: localize('staff-management-system', 'err-gen-no-user'),
                 flags: MessageFlags.Ephemeral

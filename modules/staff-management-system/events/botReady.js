@@ -23,6 +23,7 @@ const {
     runStartupSelfCheck,
     isFeatureDisabled
 } = require('../core/healthCheck');
+const { fetchMember, logWarn } = require('../core/localHelpers');
 const suspension_check_job = 'staff-management-checks';
 
 registerProtectedMessageProvider(async (client) => {
@@ -152,8 +153,10 @@ async function checkExpiredSuspensions(client, guild) {
     });
 
     for (const susp of expiredSuspensions) {
-        const member = await guild.members.fetch(susp.userId).catch(() => null);
-        const profile = await StaffProfile.findByPk(susp.userId);
+        const [member, profile] = await Promise.all([
+            fetchMember(guild, susp.userId),
+            StaffProfile.findByPk(susp.userId)
+        ]);
 
         try {
             let rolesToRestore = [];
@@ -178,10 +181,9 @@ async function checkExpiredSuspensions(client, guild) {
                 }
 
                 if (config.suspensionRole) {
-                    await member.roles.remove(config.suspensionRole).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                        context: `removing suspension role for ${member.user.tag}`,
-                        error: e.message
-                    })));
+                    await member.roles.remove(config.suspensionRole).catch(e => {
+                        logWarn(client, `removing suspension role for ${member.user.tag}`, e);
+                    });
                 }
             }
 

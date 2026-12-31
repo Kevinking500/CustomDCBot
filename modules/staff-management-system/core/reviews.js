@@ -22,8 +22,15 @@ const {
     applyFooter,
     buildPaginationRow,
     checkStaffPermissions,
-    formatFriendlyDiscordError
+    formatFriendlyDiscordError,
+    fetchMember,
+    fetchChannel,
+    fetchUser,
+    logWarn,
+    logError,
+    prepareEmbedTemplate
 } = require('./localHelpers');
+const { checkAndRecordAntiRaid } = require('./antiRaid');
 
 const RATING_COLORS = {
     1: 0xe74c3c, // Red
@@ -91,7 +98,7 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
         });
     }
 
-    const targetMember = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
+    const targetMember = await fetchMember(interaction.guild, targetUser.id);
     if (!targetMember) return interaction.editReply({
         content: localize('staff-management-system', 'err-not-mem')
     });
@@ -138,107 +145,89 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
 
     const channelId = getSafeChannelId(config.reviewLogChannel);
     const allowThanks = config.allowSayThanks !== false;
-    let threadCreated = false;
 
-    if (channelId) {
-        const channel = interaction.guild.channels.cache.get(channelId);
-        if (channel) {
-            const template = config.ratingMessage;
-            if (template && template.embeds && !template._schema) template._schema = 'v3';
-            const msgOpts = await embedTypeUntrusted(template, placeholders, ['%comment%']);
-            if (msgOpts?.content?.trim() === '') delete msgOpts.content;
-            applyRatingColor(msgOpts, stars);
+    const postReviewTask = async () => {
+        if (!channelId) return;
+        const channel = await fetchChannel(interaction.guild, channelId);
+        if (!channel) return;
 
-            // Attach Say thanks directly to the review message if threads are disabled
-            if (allowThanks && !config.createReviewThread && reviewId !== '') {
-                msgOpts.components = [...(msgOpts.components || []), buildSayThanksRow(reviewId)];
-            }
+        const msgOpts = await embedTypeUntrusted(prepareEmbedTemplate(config.ratingMessage), placeholders, ['%comment%']);
+        if (msgOpts?.content?.trim() === '') delete msgOpts.content;
+        applyRatingColor(msgOpts, stars);
 
-            const sentMessage = await channel.send(msgOpts).catch(e => {
-                client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-                    context: 'sending review log message',
-                    error: e.message
-                }));
+        // Attach Say thanks directly to the review message if threads are disabled
+        if (allowThanks && !config.createReviewThread && reviewId !== '') {
+            msgOpts.components = [...(msgOpts.components || []), buildSayThanksRow(reviewId)];
+        }
+
+        const sentMessage = await channel.send(msgOpts).catch(e => {
+            logError(client, 'sending review log message', e);
+            return null;
+        });
+        if (!sentMessage) return;
+
+        const updates = { messageUrl: sentMessage.url };
+        let threadCreated = false;
+
+        if (config.createReviewThread && typeof sentMessage.startThread === 'function') {
+            const nameTemplate = (config.reviewThreadName || 'Review #%id% - %staff-name%');
+            const threadName = nameTemplate
+                .replaceAll('%id%', String(reviewId))
+                .replaceAll('%staff-name%', targetUser.username || targetUser.id)
+                .replaceAll('%reviewer-name%', interaction.user.username || interaction.user.id)
+                .replaceAll('%rating%', stars.toString())
+                .slice(0, 100);
+
+            const thread = await sentMessage.startThread({
+                name: threadName || `Review #${reviewId}`,
+                autoArchiveDuration: 1440
+            }).catch(e => {
+                logWarn(client, `creating review thread for review #${reviewId}`, e);
                 return null;
             });
 
-            if (sentMessage) {
-                const updates = { messageUrl: sentMessage.url };
-
-                if (config.createReviewThread && typeof sentMessage.startThread === 'function') {
-                    const nameTemplate = (config.reviewThreadName || 'Review #%id% - %staff-name%');
-                    const threadName = nameTemplate
-                        .replaceAll('%id%', String(reviewId))
-                        .replaceAll('%staff-name%', targetUser.username || targetUser.id)
-                        .replaceAll('%reviewer-name%', interaction.user.username || interaction.user.id)
-                        .replaceAll('%rating%', stars.toString())
-                        .slice(0, 100);
-
-                    const thread = await sentMessage.startThread({
-                        name: threadName || `Review #${reviewId}`,
-                        autoArchiveDuration: 1440
+            if (thread) {
+                threadCreated = true;
+                updates.threadId = thread.id;
+                if (allowThanks && reviewId !== '' && typeof thread.send === 'function') {
+                    const thanksMsg = await thread.send({
+                        content: localize('staff-management-system', 'rev-thread-thanks-prompt', {
+                            staff: targetUser.toString()
+                        }),
+                        components: [buildSayThanksRow(reviewId)]
                     }).catch(e => {
-                        client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                            context: `creating review thread for review #${reviewId}`,
-                            error: e.message
-                        }));
+                        logWarn(client, `sending Say thanks button in thread for review #${reviewId}`, e);
                         return null;
                     });
-
-                    if (thread) {
-                        threadCreated = true;
-                        updates.threadId = thread.id;
-                        if (allowThanks && reviewId !== '' && typeof thread.send === 'function') {
-                            const thanksMsg = await thread.send({
-                                content: localize('staff-management-system', 'rev-thread-thanks-prompt', {
-                                    staff: targetUser.toString()
-                                }),
-                                components: [buildSayThanksRow(reviewId)]
-                            }).catch(e => {
-                                client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                                    context: `sending Say thanks button in thread for review #${reviewId}`,
-                                    error: e.message
-                                }));
-                                return null;
-                            });
-                            if (thanksMsg?.id) updates.thanksMessageId = thanksMsg.id;
-                        }
-                    }
+                    if (thanksMsg?.id) updates.thanksMessageId = thanksMsg.id;
                 }
-
-                // Fallback: if thread creation was enabled but failed, attach Say thanks to the review message
-                if (allowThanks && config.createReviewThread && !threadCreated && reviewId !== '' && typeof sentMessage.edit === 'function') {
-                    await sentMessage.edit({
-                        components: [...(sentMessage.components || []), buildSayThanksRow(reviewId)]
-                    }).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                        context: `attaching fallback Say thanks button for review #${reviewId}`,
-                        error: e.message
-                    })));
-                }
-
-                await review.update(updates);
             }
         }
-    }
 
-    // Optional DM notification to reviewed staff member
-    if (config.dmReviewedStaff !== false && config.reviewDmMessage) {
+        // Fallback: if thread creation was enabled but failed, attach Say thanks to the review message
+        if (allowThanks && config.createReviewThread && !threadCreated && reviewId !== '' && typeof sentMessage.edit === 'function') {
+            await sentMessage.edit({
+                components: [...(sentMessage.components || []), buildSayThanksRow(reviewId)]
+            }).catch(e => logWarn(client, `attaching fallback Say thanks button for review #${reviewId}`, e));
+        }
+
+        await review.update(updates);
+    };
+
+    const dmTask = async () => {
+        if (config.dmReviewedStaff === false || !config.reviewDmMessage) return;
         const targetProfile = await Profile?.findByPk?.(targetUser.id);
-        if (targetProfile?.reviewDmsEnabled !== false) {
-            const dmTemplate = config.reviewDmMessage;
-            if (dmTemplate && dmTemplate.embeds && !dmTemplate._schema) dmTemplate._schema = 'v3';
-            const dmOpts = await embedTypeV2(dmTemplate, placeholders);
-            if (dmOpts) {
-                if (dmOpts.content?.trim() === '') delete dmOpts.content;
-                applyRatingColor(dmOpts, stars);
-                dmOpts.components = [buildReviewDmOptOutRow(targetUser.id)];
-                await targetUser.send(dmOpts).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                    context: `sending review notification DM to ${targetUser.tag || targetUser.id}`,
-                    error: e.message
-                })));
-            }
-        }
-    }
+        if (targetProfile?.reviewDmsEnabled === false) return;
+
+        const dmOpts = await embedTypeV2(prepareEmbedTemplate(config.reviewDmMessage), placeholders);
+        if (!dmOpts) return;
+        if (dmOpts.content?.trim() === '') delete dmOpts.content;
+        applyRatingColor(dmOpts, stars);
+        dmOpts.components = [buildReviewDmOptOutRow(targetUser.id)];
+        await targetUser.send(dmOpts).catch(e => logWarn(client, `sending review notification DM to ${targetUser.tag || targetUser.id}`, e));
+    };
+
+    await Promise.all([postReviewTask(), dmTask()]);
 
     await interaction.editReply({
         content: localize('staff-management-system', 'succ-review', {
@@ -346,7 +335,7 @@ async function handleReviewThanksSubmit(client, interaction, reviewIdRaw) {
         });
     }
 
-    const authorUser = await client.users.fetch(review.authorId).catch(() => null);
+    const authorUser = await fetchUser(client, review.authorId);
     if (!authorUser) {
         return interaction.reply({
             content: localize('staff-management-system', 'err-unknown-user'),
@@ -366,8 +355,7 @@ async function handleReviewThanksSubmit(client, interaction, reviewIdRaw) {
         '%staff-avatar%': interaction.user.displayAvatarURL?.({ dynamic: true }) || ''
     };
 
-    const template = config.sayThanksMessage;
-    if (template && template.embeds && !template._schema) template._schema = 'v3';
+    const template = prepareEmbedTemplate(config.sayThanksMessage);
     const templateUsesMsgParam = template && JSON.stringify(template).includes('%message%');
 
     const dmOpts = await embedTypeV2(template, placeholders) || {
@@ -406,10 +394,7 @@ async function handleReviewThanksSubmit(client, interaction, reviewIdRaw) {
     try {
         await authorUser.send(dmOpts);
     } catch (e) {
-        client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-            context: `sending Say thanks DM to ${authorUser.tag || authorUser.id}`,
-            error: e.message
-        }));
+        logWarn(client, `sending Say thanks DM to ${authorUser.tag || authorUser.id}`, e);
         return interaction.reply({
             content: formatFriendlyDiscordError(e),
             flags: MessageFlags.Ephemeral
@@ -521,7 +506,6 @@ async function deleteReview(client, interaction, reviewId, reason = null) {
         });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'REVIEW_DELETE',
@@ -532,33 +516,31 @@ async function deleteReview(client, interaction, reviewId, reason = null) {
         return interaction.editReply({ content: arCheck.message });
     }
 
-    // Best-effort cleanup of posted message & thread
+    // Best-effort cleanup of posted message & thread in parallel
+    const cleanupTasks = [];
     if (review.threadId) {
-        const thread = await interaction.guild.channels.fetch(review.threadId).catch(() => null);
-        if (thread && typeof thread.delete === 'function') {
-            await thread.delete(`Review #${review.id} deleted by ${interaction.user.tag}`).catch(e => {
-                client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                    context: `deleting review thread #${review.id}`,
-                    error: e.message
-                }));
-            });
-        }
+        cleanupTasks.push((async () => {
+            const thread = await fetchChannel(interaction.guild, review.threadId);
+            if (thread && typeof thread.delete === 'function') {
+                await thread.delete(`Review #${review.id} deleted by ${interaction.user.tag}`).catch(e => {
+                    logWarn(client, `deleting review thread #${review.id}`, e);
+                });
+            }
+        })());
     }
     const loc = parseMessageUrl(review.messageUrl);
     if (loc) {
-        const channel = await interaction.guild.channels.fetch(loc.channelId).catch(() => null);
-        if (channel?.messages?.fetch) {
-            const msg = await channel.messages.fetch(loc.messageId).catch(() => null);
-            if (msg && typeof msg.delete === 'function') {
-                await msg.delete().catch(e => {
-                    client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-                        context: `deleting review message #${review.id}`,
-                        error: e.message
-                    }));
-                });
+        cleanupTasks.push((async () => {
+            const channel = await fetchChannel(interaction.guild, loc.channelId);
+            if (channel?.messages?.fetch) {
+                const msg = await channel.messages.fetch(loc.messageId).catch(() => null);
+                if (msg && typeof msg.delete === 'function') {
+                    await msg.delete().catch(e => logWarn(client, `deleting review message #${review.id}`, e));
+                }
             }
-        }
+        })());
     }
+    if (cleanupTasks.length > 0) await Promise.all(cleanupTasks);
 
     await review.destroy();
 
@@ -673,7 +655,6 @@ async function handleReviewBlockSubmit(client, interaction, targetUserId) {
         });
     }
 
-    const { checkAndRecordAntiRaid } = require('./antiRaid');
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
         action: 'REVIEW_BLOCK',
@@ -701,7 +682,7 @@ async function handleReviewBlockSubmit(client, interaction, targetUserId) {
     const canUpdate = typeof interaction.deferUpdate === 'function' && Boolean(interaction.message);
     if (canUpdate) await interaction.deferUpdate();
 
-    const targetUser = await client.users.fetch(targetUserId).catch(() => null);
+    const targetUser = await fetchUser(client, targetUserId);
     if (!targetUser) {
         const msg = {
             content: localize('staff-management-system', 'succ-rev-blocked', { user: `<@${targetUserId}>` }),
@@ -746,7 +727,7 @@ async function handleReviewUnblockButton(client, interaction, targetUserId) {
         target: targetUserId
     }));
 
-    const targetUser = await client.users.fetch(targetUserId).catch(() => null);
+    const targetUser = await fetchUser(client, targetUserId);
     if (!targetUser) {
         return interaction.editReply({
             content: localize('staff-management-system', 'succ-rev-unblocked', { user: `<@${targetUserId}>` }),
