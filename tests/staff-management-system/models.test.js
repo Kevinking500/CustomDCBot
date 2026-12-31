@@ -83,6 +83,9 @@ describe('staff-management-system models', () => {
             min: 1,
             max: 5
         });
+        expect(attributes.threadId.allowNull).toBe(true);
+        expect(attributes.thanksSent.defaultValue).toBe(false);
+        expect(attributes.thanksMessageId.allowNull).toBe(true);
         expect(config.name).toBe('StaffReview');
     });
 
@@ -97,6 +100,10 @@ describe('staff-management-system models', () => {
         expect(attributes.activityStatus.defaultValue).toBe('ACTIVE');
         expect(attributes.isSuspended.defaultValue).toBe(false);
         expect(attributes.onBreak.defaultValue).toBe(false);
+        expect(attributes.reviewDmsEnabled.defaultValue).toBe(true);
+        expect(attributes.isReviewBlocked.defaultValue).toBe(false);
+        expect(attributes.reviewBlockReason.allowNull).toBe(true);
+        expect(attributes.reviewBlockedBy.allowNull).toBe(true);
         expect(options.tableName).toBe('staff_management_profiles');
     });
 
@@ -130,13 +137,18 @@ describe('staff-management-system models', () => {
         });
     });
 
-    test('Promotion: newRole required, reason optional', () => {
+    test('Promotion: newRole required, reason optional, approval columns with APPROVED default', () => {
         const {
             attributes,
             options
         } = load('Promotion');
         expect(attributes.newRole.allowNull).toBe(false);
         expect(attributes.reason.allowNull).toBe(true);
+        expect(attributes.status.allowNull).toBe(false);
+        expect(attributes.status.defaultValue).toBe('APPROVED');
+        expect(attributes.approverId.allowNull).toBe(true);
+        expect(attributes.approvalChannelId.allowNull).toBe(true);
+        expect(attributes.approvalMessageId.allowNull).toBe(true);
         expect(options.tableName).toBe('staff_management_promotions');
     });
 
@@ -166,7 +178,7 @@ describe('staff-management-system models', () => {
         }]);
     });
 
-    test('StaffShift: type defaults to Staff, breakCount defaults to 0', () => {
+    test('StaffShift: type defaults to Staff, breakCount/totalBreakSeconds/breaks/endReason/autoEndCheckSent', () => {
         const {
             attributes,
             options
@@ -175,6 +187,45 @@ describe('staff-management-system models', () => {
         expect(attributes.endTime.allowNull).toBe(true);
         expect(attributes.type.defaultValue).toBe('Staff');
         expect(attributes.breakCount.defaultValue).toBe(0);
+        expect(attributes.breaks.defaultValue).toBe('[]');
+        expect(attributes.totalBreakSeconds.defaultValue).toBe(0);
+        expect(attributes.endReason.allowNull).toBe(true);
+        expect(attributes.autoEndCheckSent.defaultValue).toBe(false);
         expect(options.tableName).toBe('staff_management_shifts');
+    });
+
+    test('DutyMeta: key PK, nullable value, correct tableName and config', () => {
+        const {
+            attributes,
+            options,
+            config
+        } = load('DutyMeta');
+        expect(attributes.key.primaryKey).toBe(true);
+        expect(attributes.key.allowNull).toBe(false);
+        expect(attributes.value.allowNull).toBe(true);
+        expect(options.tableName).toBe('staff_management_duty_meta');
+        expect(config).toEqual({
+            name: 'DutyMeta',
+            module: 'staff-management-system'
+        });
+    });
+
+    test('AntiRaidEvent: required actorId/action, blocked defaults false, indexes present', () => {
+        const {
+            attributes,
+            options,
+            config
+        } = load('AntiRaidEvent');
+        expect(attributes.id.primaryKey).toBe(true);
+        expect(attributes.id.autoIncrement).toBe(true);
+        expect(attributes.actorId.allowNull).toBe(false);
+        expect(attributes.action.allowNull).toBe(false);
+        expect(attributes.blocked.defaultValue).toBe(false);
+        expect(options.tableName).toBe('staff_management_anti_raid_events');
+        expect(options.indexes.length).toBeGreaterThanOrEqual(3);
+        expect(config).toEqual({
+            name: 'AntiRaidEvent',
+            module: 'staff-management-system'
+        });
     });
 });

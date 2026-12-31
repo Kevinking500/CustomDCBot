@@ -11,19 +11,24 @@
     {
       "id": "suspensions",
       "icon": "fa fa-bell-exclamation",
-      "displayName": "Suspensions Logic"
+      "displayName": "Suspensions logic"
+    },
+    {
+      "id": "termination",
+      "icon": "fas fa-user-slash",
+      "displayName": "Automated termination"
     },
     {
       "id": "messages",
       "icon": "fa fa-messages",
-      "displayName": "Messages & Embeds"
+      "displayName": "Messages & embeds"
     }
   ],
   "content": [
     {
       "name": "enableInfractions",
       "category": "logic",
-      "humanName": "Enable Infractions System",
+      "humanName": "Enable infractions system",
       "description": "Enabling this will unlock features such as issuing infractions to staff members, suspensions and more.",
       "type": "boolean",
       "elementToggle": true,
@@ -32,7 +37,7 @@
     {
       "name": "infractionTypes",
       "category": "logic",
-      "humanName": "Infraction Types",
+      "humanName": "Infraction types",
       "description": "These are the types of infractions that can be issued to staff members. You can customize these to fit your infractions system.",
       "type": "array",
       "content": "string",
@@ -47,7 +52,7 @@
     {
       "name": "infractionLogChannel",
       "category": "messages",
-      "humanName": "Infraction Log Channel",
+      "humanName": "Infraction log channel",
       "description": "Where should infractions and suspensions be announced?",
       "type": "channelID",
       "channelTypes": [
@@ -57,9 +62,27 @@
       "default": ""
     },
     {
+      "name": "enableAutoTermination",
+      "category": "termination",
+      "humanName": "Enable automated termination",
+      "description": "When an infraction with type 'Termination' is issued, permanently removes all roles at and above the configured termination base role (or lowest staff role). Warning: this can be heavily abused during raids. Keep this disabled unless you trust your staff and keep the role hierarchy safeguard enabled.",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "name": "terminationBaseRole",
+      "category": "termination",
+      "humanName": "Termination base role (optional)",
+      "description": "Removes this role and all roles above it when a termination infraction is issued. Leave empty to fall back to the lowest configured staff role.",
+      "type": "roleID",
+      "allowNull": true,
+      "dependsOn": "enableAutoTermination",
+      "default": ""
+    },
+    {
       "name": "enableSuspensions",
       "category": "suspensions",
-      "humanName": "Enable Suspensions System",
+      "humanName": "Enable suspensions system",
       "description": "Suspensions temporarily strip a staff member of their roles, and give them back after the specified duration.",
       "type": "boolean",
       "default": true

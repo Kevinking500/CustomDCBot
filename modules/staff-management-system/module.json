@@ -18,7 +18,9 @@
     "configs/shifts.json",
     "configs/status.json",
     "configs/profiles.json",
-    "configs/activity-checks.json"
+    "configs/activity-checks.json",
+    "configs/anti-raid.json",
+    "configs/anti-raid-rules.json"
   ],
   "tags": [
     "administration"

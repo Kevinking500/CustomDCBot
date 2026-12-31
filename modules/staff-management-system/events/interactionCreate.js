@@ -2,10 +2,25 @@ const {
     getConfig,
     checkStaffPermissions,
     applyFooter,
-    canViewRecordsOf
+    canViewRecordsOf,
+    formatFriendlyDiscordError
 } = require('../core/localHelpers');
-const { generateReviewHistoryResponse } = require('../core/reviews');
-const { generatePromotionHistoryResponse } = require('../core/promotions');
+const {
+    generateReviewHistoryResponse,
+    handleReviewThanksButton,
+    handleReviewThanksSubmit,
+    handleReviewDmOffButton,
+    handleReviewBlockButton,
+    handleReviewBlockSubmit,
+    handleReviewUnblockButton
+} = require('../core/reviews');
+const { handleProfileSelect } = require('../core/profiles');
+const {
+    generatePromotionHistoryResponse,
+    handlePromotionApproveButton,
+    handlePromotionDenyButton,
+    handlePromotionDenySubmit
+} = require('../core/promotions');
 const { generateInfractionHistoryResponse } = require('../core/infractions');
 const {
     generateUserPanel,
@@ -17,6 +32,8 @@ const {
     generatePanelShifts,
     generatePanelDeletion,
     executeDataDeletion,
+    getDeletionCooldown,
+    setDeletionCooldown,
     generatePanelSubpage
 } = require('../core/panels');
 const {
@@ -38,6 +55,7 @@ const {
     handleBoardRequestSubmit,
     handleBoardViewButton
 } = require('../core/staffStatus');
+const { dateToDiscordTimestamp } = require('../../../src/functions/helpers');
 const { localize } = require('../../../src/functions/localize');
 const { buttonHandlers: dutyHandlers } = require('../core/duty');
 const {
@@ -46,6 +64,12 @@ const {
     handleToggleReminderButton,
     handleAcAnalysisButton
 } = require('../core/activityChecks');
+const {
+    rejectIfQuarantined,
+    checkAndRecordAntiRaid,
+    handleAntiRaidAlertUnquarantineButton,
+    handleAntiRaidAlertUnlockButton
+} = require('../core/antiRaid');
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, EmbedBuilder, MessageFlags, ModalBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
 
 /**
@@ -66,8 +90,45 @@ async function rejectUnlessMayView(client, interaction, targetId) {
 
 module.exports.run = async (client, interaction) => {
     if (!client.botReadyAt) return;
-    if (!interaction.guild || interaction.guild.id !== client.guildID) return;
     if (!interaction.customId || (!interaction.customId.startsWith('staff-mgmt_') && !interaction.customId.startsWith('duty-mgmt_'))) return;
+
+    // Anti-raid module-wide quarantine check (server owner bypasses as break-glass)
+    if (await rejectIfQuarantined(client, interaction)) return;
+
+    // DM-safe handlers (EOS detailed report, auto-end check-in, review DM opt-out)
+    if (
+        interaction.customId.startsWith('duty-mgmt_eos_') ||
+        interaction.customId.startsWith('duty-mgmt_checkin_') ||
+        interaction.customId.startsWith('staff-mgmt_rev-dm-off_')
+    ) {
+        if (interaction.guild && interaction.guild.id !== client.guildID) return;
+        try {
+            const dmParts = interaction.customId.split('_');
+            if (dmParts[1] === 'eos') return await dutyHandlers.handleShiftEosReportButton(client, interaction, dmParts[2]);
+            if (dmParts[1] === 'checkin') return await dutyHandlers.handleShiftCheckinButton(client, interaction, dmParts[2]);
+            if (dmParts[1] === 'rev-dm-off') return await handleReviewDmOffButton(client, interaction, dmParts[2]);
+        } catch (e) {
+            client.logger.error(localize('staff-management-system', 'log-int-error', { error: e.stack }));
+            if (!interaction.replied && !interaction.deferred) {
+                try {
+                    await interaction.reply({
+                        content: formatFriendlyDiscordError(e),
+                        flags: MessageFlags.Ephemeral
+                    });
+                } catch (err) {}
+            } else {
+                try {
+                    await interaction.followUp({
+                        content: formatFriendlyDiscordError(e),
+                        flags: MessageFlags.Ephemeral
+                    });
+                } catch (err) {}
+            }
+        }
+        return;
+    }
+
+    if (!interaction.guild || interaction.guild.id !== client.guildID) return;
 
     try {
         const parts = interaction.customId.split('_');
@@ -92,22 +153,59 @@ module.exports.run = async (client, interaction) => {
                 await interaction.deferUpdate();
                 return await dutyHandlers.handleDutyDropdown(client, interaction, parts[2], interaction.values[0]);
             }
-
-            if (['start', 'break', 'end', 'hist', 'lb', 'admin-forceend', 'admin-voidactive'].includes(dutyAction)) {
-                 await interaction.deferUpdate();
+            if (interaction.isStringSelectMenu() && dutyAction === 'panel-starttype') {
+                await interaction.deferUpdate();
+                return await dutyHandlers.handlePanelStartTypeSelect(client, interaction);
+            }
+            if (interaction.isStringSelectMenu() && dutyAction === 'srv-transfer-select') {
+                await interaction.deferUpdate();
+                return await dutyHandlers.handleServerTransferSelect(client, interaction);
+            }
+            if (interaction.isStringSelectMenu() && dutyAction === 'admin-select') {
+                return await dutyHandlers.handleDutyAdminSelect(client, interaction);
+            }
+            if (interaction.isStringSelectMenu() && dutyAction === 'srv-select') {
+                return await dutyHandlers.handleServerSelect(client, interaction);
             }
 
-            if (dutyAction === 'start')                return await dutyHandlers.handleDutyStartButton(client, interaction);
-            if (dutyAction === 'break')                return await dutyHandlers.handleDutyBreakButton(client, interaction);
-            if (dutyAction === 'end')                  return await dutyHandlers.handleDutyEndButton(client, interaction);
-            if (dutyAction === 'hist')                 return await dutyHandlers.handleDutyHistPageButton(client, interaction);
-            if (dutyAction === 'lb')                   return await dutyHandlers.handleDutyLbPageButton(client, interaction);
-            if (dutyAction === 'admin-forceend')       return await dutyHandlers.handleDutyAdminForceEnd(client, interaction);
-            if (dutyAction === 'admin-voidactive')     return await dutyHandlers.handleDutyAdminVoidActive(client, interaction);
-            if (dutyAction === 'admin-voidall')        return await dutyHandlers.handleDutyAdminVoidAll(client, interaction);
-            if (dutyAction === 'admin-voidall-submit') return await dutyHandlers.handleDutyAdminVoidAllSubmit(client, interaction);
-            if (dutyAction === 'admin-addtime')        return await dutyHandlers.handleDutyAdminAddTimeButton(client, interaction);
-            if (dutyAction === 'admin-addtime-submit') return await dutyHandlers.handleDutyAdminAddTimeSubmit(client, interaction);
+            if ([
+                'start', 'break', 'end', 'hist', 'lb',
+                'admin-forceend', 'admin-voidactive',
+                'srv-cancel', 'srv-forceoff', 'srv-forceoff-confirm',
+                'srv-transfer', 'srv-transfer-confirm',
+                'srv-recover', 'srv-recover-confirm'
+            ].includes(dutyAction)) {
+                await interaction.deferUpdate();
+            }
+
+            if (dutyAction === 'start')                   return await dutyHandlers.handleDutyStartButton(client, interaction);
+            if (dutyAction === 'break')                   return await dutyHandlers.handleDutyBreakButton(client, interaction);
+            if (dutyAction === 'end')                     return await dutyHandlers.handleDutyEndButton(client, interaction);
+            if (dutyAction === 'hist')                    return await dutyHandlers.handleDutyHistPageButton(client, interaction);
+            if (dutyAction === 'lb')                      return await dutyHandlers.handleDutyLbPageButton(client, interaction);
+            if (dutyAction === 'admin-forceend')          return await dutyHandlers.handleDutyAdminForceEnd(client, interaction);
+            if (dutyAction === 'admin-voidactive')        return await dutyHandlers.handleDutyAdminVoidActive(client, interaction);
+            if (dutyAction === 'admin-voidall')           return await dutyHandlers.handleDutyAdminVoidAll(client, interaction);
+            if (dutyAction === 'admin-voidall-submit')    return await dutyHandlers.handleDutyAdminVoidAllSubmit(client, interaction);
+            if (dutyAction === 'admin-addtime')           return await dutyHandlers.handleDutyAdminAddTimeButton(client, interaction);
+            if (dutyAction === 'admin-addtime-submit')    return await dutyHandlers.handleDutyAdminAddTimeSubmit(client, interaction);
+            if (dutyAction === 'admin-removetime')        return await dutyHandlers.handleDutyAdminRemoveTimeButton(client, interaction);
+            if (dutyAction === 'admin-removetime-submit') return await dutyHandlers.handleDutyAdminRemoveTimeSubmit(client, interaction);
+            if (dutyAction === 'panel-on')                return await dutyHandlers.handlePanelOnDutyButton(client, interaction);
+            if (dutyAction === 'panel-break')             return await dutyHandlers.handlePanelBreakButton(client, interaction);
+            if (dutyAction === 'panel-off')               return await dutyHandlers.handlePanelOffDutyButton(client, interaction);
+            if (dutyAction === 'panel-my')                return await dutyHandlers.handlePanelMyButton(client, interaction);
+            if (dutyAction === 'srv-cancel')              return await dutyHandlers.handleServerCancel(client, interaction);
+            if (dutyAction === 'srv-forceoff')            return await dutyHandlers.handleServerForceOffConfirm(client, interaction);
+            if (dutyAction === 'srv-forceoff-confirm')    return await dutyHandlers.handleServerForceOffExecute(client, interaction);
+            if (dutyAction === 'srv-transfer')            return await dutyHandlers.handleServerTransferStart(client, interaction);
+            if (dutyAction === 'srv-transfer-confirm')    return await dutyHandlers.handleServerTransferExecute(client, interaction);
+            if (dutyAction === 'srv-voidall')             return await dutyHandlers.handleServerVoidAllModal(client, interaction);
+            if (dutyAction === 'srv-voidall-submit')      return await dutyHandlers.handleServerVoidAllSubmit(client, interaction);
+            if (dutyAction === 'srv-wipe')                return await dutyHandlers.handleServerWipeModal(client, interaction);
+            if (dutyAction === 'srv-wipe-submit')         return await dutyHandlers.handleServerWipeSubmit(client, interaction);
+            if (dutyAction === 'srv-recover')             return await dutyHandlers.handleServerRecoverConfirm(client, interaction);
+            if (dutyAction === 'srv-recover-confirm')     return await dutyHandlers.handleServerRecoverExecute(client, interaction);
             return;
         }
 
@@ -215,6 +313,16 @@ module.exports.run = async (client, interaction) => {
                 return interaction.update(payload);
             }
 
+            const activeCooldown = await getDeletionCooldown(client, targetId, selection);
+            if (activeCooldown) {
+                return interaction.reply({
+                    content: localize('staff-management-system', 'err-del-cooldown', {
+                        time: dateToDiscordTimestamp(activeCooldown, 'R')
+                    }),
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
             let confirmPhrase = localize('staff-management-system', 'del-conf-phrase');
             if (confirmPhrase.length > 100) {
                 confirmPhrase = localize('staff-management-system', 'fallback-conf-phrase');
@@ -264,6 +372,15 @@ module.exports.run = async (client, interaction) => {
             if (interaction.fields.getTextInputValue('confirm').trim() !== confirmPhrase) {
                 return interaction.editReply({
                     content: localize('staff-management-system', 'err-conf-fail')
+                });
+            }
+
+            const activeCooldown = await getDeletionCooldown(client, targetId, selection);
+            if (activeCooldown) {
+                return interaction.editReply({
+                    content: localize('staff-management-system', 'err-del-cooldown', {
+                        time: dateToDiscordTimestamp(activeCooldown, 'R')
+                    })
                 });
             }
 
@@ -317,7 +434,33 @@ module.exports.run = async (client, interaction) => {
                     }
 
                     if (btnInt.customId.includes('confirm')) {
+                        const btnCooldown = await getDeletionCooldown(client, targetId, 'del_all');
+                        if (btnCooldown) {
+                            return btnInt.update({
+                                content: localize('staff-management-system', 'err-del-cooldown', {
+                                    time: dateToDiscordTimestamp(btnCooldown, 'R')
+                                }),
+                                embeds: [],
+                                components: []
+                            });
+                        }
+
+                        const arCheck = await checkAndRecordAntiRaid(client, {
+                            interaction: btnInt,
+                            action: 'DATA_DELETION',
+                            targetId,
+                            summary: `Deleted all data (del_all) for <@${targetId}>`
+                        });
+                        if (!arCheck.allowed) {
+                            return btnInt.update({
+                                content: arCheck.message,
+                                embeds: [],
+                                components: []
+                            });
+                        }
+
                         await executeDataDeletion(client, targetId, 'del_all');
+                        await setDeletionCooldown(client, targetId, 'del_all');
 
                         client.logger.info(localize('staff-management-system', 'log-del-all', {
                             target: targetId,
@@ -350,7 +493,18 @@ module.exports.run = async (client, interaction) => {
                 return;
             }
 
+            const arCheck = await checkAndRecordAntiRaid(client, {
+                interaction,
+                action: 'DATA_DELETION',
+                targetId,
+                summary: `Deleted ${selection} data for <@${targetId}>`
+            });
+            if (!arCheck.allowed) {
+                return interaction.editReply({ content: arCheck.message });
+            }
+
             await executeDataDeletion(client, targetId, selection);
+            await setDeletionCooldown(client, targetId, selection);
             client.logger.info(localize('staff-management-system', 'log-del-type', {
                 type: selection,
                 target: targetId,
@@ -412,7 +566,10 @@ module.exports.run = async (client, interaction) => {
         if (interaction.isModalSubmit() && action === 'board-req-submit') return handleBoardRequestSubmit(client, interaction);
         if (action === 'board-view') return handleBoardViewButton(client, interaction);
 
-        // ----- Profile edit submission -----
+        // ----- Profile edit submission & dropdown -----
+        if (interaction.isStringSelectMenu() && action === 'prof-select') {
+            return handleProfileSelect(client, interaction, parts[2]);
+        }
         if (interaction.isModalSubmit() && action === 'profile-edit') {
             const nickname = interaction.fields.getTextInputValue('nickname');
             const intro = interaction.fields.getTextInputValue('intro');
@@ -428,6 +585,22 @@ module.exports.run = async (client, interaction) => {
                 flags: MessageFlags.Ephemeral
             });
         }
+
+        // ----- Review actions (Say thanks & blocklist) -----
+        if (action === 'rev-thanks') return handleReviewThanksButton(client, interaction, parts[2]);
+        if (interaction.isModalSubmit() && action === 'rev-thanks-submit') return handleReviewThanksSubmit(client, interaction, parts[2]);
+        if (action === 'rev-block') return handleReviewBlockButton(client, interaction, parts[2]);
+        if (interaction.isModalSubmit() && action === 'rev-block-submit') return handleReviewBlockSubmit(client, interaction, parts[2]);
+        if (action === 'rev-unblock') return handleReviewUnblockButton(client, interaction, parts[2]);
+
+        // ----- Promotion approval actions -----
+        if (action === 'prom-appr') return handlePromotionApproveButton(client, interaction, parts[2]);
+        if (action === 'prom-deny') return handlePromotionDenyButton(client, interaction, parts[2]);
+        if (interaction.isModalSubmit() && action === 'prom-deny-submit') return handlePromotionDenySubmit(client, interaction, parts[2]);
+
+        // ----- Anti-raid alert buttons -----
+        if (action === 'ar-unq') return handleAntiRaidAlertUnquarantineButton(client, interaction, parts[2]);
+        if (action === 'ar-unl') return handleAntiRaidAlertUnlockButton(client, interaction, parts[2], parts[3], parts[4]);
 
         // ----- Activity checks buttons -----
         if (action === 'ac-respond') {
@@ -448,13 +621,13 @@ module.exports.run = async (client, interaction) => {
         if (!interaction.replied && !interaction.deferred) {
             try {
                 await interaction.reply({
-                    content: localize('staff-management-system', 'err-internal'),
+                    content: formatFriendlyDiscordError(e),
                     flags: MessageFlags.Ephemeral
             }); } catch (err) {}
         } else {
             try {
                 await interaction.followUp({
-                    content: localize('staff-management-system', 'err-internal'),
+                    content: formatFriendlyDiscordError(e),
                     flags: MessageFlags.Ephemeral
             }); } catch (err) {}
         }

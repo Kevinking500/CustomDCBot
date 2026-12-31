@@ -48,6 +48,24 @@ module.exports = class StaffManagementProfile extends Model {
             breakStartTime: {
                 type: DataTypes.DATE,
                 allowNull: true
+            },
+            reviewDmsEnabled: {
+                type: DataTypes.BOOLEAN,
+                allowNull: false,
+                defaultValue: true
+            },
+            isReviewBlocked: {
+                type: DataTypes.BOOLEAN,
+                allowNull: false,
+                defaultValue: false
+            },
+            reviewBlockReason: {
+                type: DataTypes.TEXT,
+                allowNull: true
+            },
+            reviewBlockedBy: {
+                type: DataTypes.STRING,
+                allowNull: true
             }
         }, {
             tableName: 'staff_management_profiles',

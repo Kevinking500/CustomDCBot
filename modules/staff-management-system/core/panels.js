@@ -193,7 +193,10 @@ async function generatePanelPromotions(client, targetUser, page = 1) {
     if (rows.length === 0) {
         desc = desc + localize('staff-management-system', 'p-no-hist');
     } else {
-        desc = desc + rows.map(r => `**${localize('staff-management-system', 'label-role')}:** <@&${r.newRole}>\n**${localize('staff-management-system', 'label-prom-by')}:** <@${r.issuerId}>\n**${localize('staff-management-system', 'label-date')}:** ${dateToDiscordTimestamp(r.createdAt, 'R')}\n**${localize('staff-management-system', 'general-rsn')}:** ${r.reason}`).join('\n\n');
+        desc = desc + rows.map(r => {
+            const statusBadge = r.status && r.status !== 'APPROVED' ? ` **[${formatStatusLabel(r.status)}]**\n` : '';
+            return `${statusBadge}**${localize('staff-management-system', 'label-role')}:** <@&${r.newRole}>\n**${localize('staff-management-system', 'label-prom-by')}:** <@${r.issuerId}>\n**${localize('staff-management-system', 'label-date')}:** ${dateToDiscordTimestamp(r.createdAt, 'R')}\n**${localize('staff-management-system', 'general-rsn')}:** ${r.reason}`;
+        }).join('\n\n');
     }
 
     embed.setDescription(desc);
@@ -689,6 +692,51 @@ async function executeDataDeletion(client, targetId, dataType) {
     }
 }
 
+const DELETION_COOLDOWN_INDIVIDUAL_MS = 24 * 60 * 60 * 1000;
+const DELETION_COOLDOWN_ALL_MS = 168 * 60 * 60 * 1000;
+
+async function getDeletionCooldown(client, targetId, dataType) {
+    const DutyMeta = client.models['staff-management-system']?.['DutyMeta'];
+    if (!DutyMeta) return null;
+
+    const now = Date.now();
+    const keys = [`del_cd:${targetId}:del_all`];
+    if (dataType && dataType !== 'del_all') {
+        keys.push(`del_cd:${targetId}:${dataType}`);
+    }
+
+    let latestExpiry = null;
+    for (const key of keys) {
+        const row = await DutyMeta.findByPk(key);
+        if (!row?.value) continue;
+        const expiryMs = parseInt(row.value, 10);
+        if (Number.isFinite(expiryMs) && expiryMs > now) {
+            if (latestExpiry === null || expiryMs > latestExpiry) {
+                latestExpiry = expiryMs;
+            }
+        }
+    }
+
+    return latestExpiry !== null ? new Date(latestExpiry) : null;
+}
+
+async function setDeletionCooldown(client, targetId, dataType) {
+    const DutyMeta = client.models['staff-management-system']?.['DutyMeta'];
+    if (!DutyMeta) return null;
+
+    const durationMs = dataType === 'del_all'
+        ? DELETION_COOLDOWN_ALL_MS
+        : DELETION_COOLDOWN_INDIVIDUAL_MS;
+    const expiryMs = Date.now() + durationMs;
+
+    await DutyMeta.upsert({
+        key: `del_cd:${targetId}:${dataType}`,
+        value: String(expiryMs)
+    });
+
+    return new Date(expiryMs);
+}
+
 module.exports = {
     generatePanelSubpage,
     generateUserPanel,
@@ -699,5 +747,7 @@ module.exports = {
     generatePanelActivity,
     generatePanelShifts,
     generatePanelDeletion,
-    executeDataDeletion
+    executeDataDeletion,
+    getDeletionCooldown,
+    setDeletionCooldown
 };

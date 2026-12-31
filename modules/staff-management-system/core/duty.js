@@ -13,9 +13,19 @@ const {
     StringSelectMenuBuilder,
     ModalBuilder,
     TextInputBuilder,
-    TextInputStyle
+    TextInputStyle,
+    AttachmentBuilder,
+    ContainerBuilder,
+    SectionBuilder,
+    ThumbnailBuilder,
+    SeparatorBuilder,
+    SeparatorSpacingSize,
+    TextDisplayBuilder
 } = require('discord.js');
-const { Op } = require('sequelize');
+const { Op, fn, col, literal } = require('sequelize');
+const schedule = require('node-schedule');
+const { dateToDiscordTimestamp, embedTypeV2, parseEmbedColor } = require('../../../src/functions/helpers');
+const { protectMessage, unprotectMessage } = require('../../../src/functions/protectedMessages');
 const {
     getConfig,
     applyFooter,
@@ -26,6 +36,12 @@ const {
     chunkFieldLines
 } = require('./localHelpers');
 const { localize } = require('../../../src/functions/localize');
+const { isFeatureDisabled } = require('./healthCheck');
+
+const BOARD_DEBOUNCE_MS = 10000;
+const WIPE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const BACKUP_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const boardDebounceTimers = new Map();
 
 function getLookbackDate(config) {
     const lookback = config.leaderboardLookback || 'Weekly';
@@ -39,6 +55,11 @@ function getLookbackDate(config) {
 function canUseDutyAdmin(client, member) {
     const generalConfig = getConfig(client, 'configuration');
     return checkStaffPermissions(member, generalConfig, 'supervisor');
+}
+
+function canUseServerPanel(client, member) {
+    const generalConfig = getConfig(client, 'configuration');
+    return checkStaffPermissions(member, generalConfig, 'management');
 }
 
 function checkDutyAdminPermission(client, interaction) {
@@ -55,6 +76,71 @@ function checkDutyAdminPermission(client, interaction) {
     return interaction.reply(payload);
 }
 
+function checkServerPanelPermission(client, interaction) {
+    if (canUseServerPanel(client, interaction.member)) return null;
+
+    const payload = {
+        content: localize('staff-management-system', 'err-no-perm'),
+        flags: MessageFlags.Ephemeral
+    };
+
+    if (interaction.deferred || interaction.replied) {
+        return interaction.followUp(payload);
+    }
+    return interaction.reply(payload);
+}
+
+function parseShiftBreaks(shift) {
+    if (!shift?.breaks) return [];
+    if (Array.isArray(shift.breaks)) return shift.breaks;
+    try {
+        const parsed = JSON.parse(shift.breaks);
+        return Array.isArray(parsed) ? parsed : [];
+    } catch {
+        return [];
+    }
+}
+
+function computeTotalBreakSeconds(breaks) {
+    let totalMs = 0;
+    for (const brk of breaks) {
+        if (!brk?.start || !brk?.end) continue;
+        const s = new Date(brk.start).getTime();
+        const e = new Date(brk.end).getTime();
+        if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+            totalMs += e - s;
+        }
+    }
+    return Math.floor(totalMs / 1000);
+}
+
+function computeNetWorkedSeconds(shift, profile = null, now = new Date()) {
+    if (!shift?.startTime) return 0;
+    const startMs = new Date(shift.startTime).getTime();
+    const endMs = shift.endTime ? new Date(shift.endTime).getTime() : now.getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return 0;
+
+    let breakSeconds = parseInt(shift.totalBreakSeconds, 10) || 0;
+    if (!shift.endTime && profile?.onBreak && profile?.breakStartTime) {
+        const bs = new Date(profile.breakStartTime).getTime();
+        if (Number.isFinite(bs) && now.getTime() > bs) {
+            breakSeconds += Math.floor((now.getTime() - bs) / 1000);
+        }
+    }
+    return Math.max(0, Math.floor((endMs - startMs) / 1000) - breakSeconds);
+}
+
+function getLastBreakEndMs(shift) {
+    const breaks = parseShiftBreaks(shift);
+    for (let i = breaks.length - 1; i >= 0; i--) {
+        if (breaks[i]?.end) {
+            const ms = new Date(breaks[i].end).getTime();
+            if (Number.isFinite(ms)) return ms;
+        }
+    }
+    return null;
+}
+
 async function applyBreakElapsedToShift(activeShift, breakStartTime, now = new Date()) {
     if (!activeShift || !breakStartTime) return;
 
@@ -64,9 +150,37 @@ async function applyBreakElapsedToShift(activeShift, breakStartTime, now = new D
     const elapsedBreakMs = now.getTime() - breakStartedAt.getTime();
     if (elapsedBreakMs <= 0) return;
 
-    await activeShift.update({
-        startTime: new Date(new Date(activeShift.startTime).getTime() + elapsedBreakMs)
+    const breaks = parseShiftBreaks(activeShift);
+    breaks.push({
+        start: breakStartedAt.toISOString(),
+        end: now.toISOString()
     });
+    const totalBreakSeconds = computeTotalBreakSeconds(breaks);
+
+    await activeShift.update({
+        breaks: JSON.stringify(breaks),
+        totalBreakSeconds
+    });
+    activeShift.breaks = JSON.stringify(breaks);
+    activeShift.totalBreakSeconds = totalBreakSeconds;
+}
+
+function getShiftJobName(kind, shiftId) {
+    return `staff-mgmt-shift-${kind}-${shiftId}`;
+}
+
+function cancelShiftTimers(shiftId) {
+    for (const kind of ['checkin', 'autoend', 'brkwarn', 'brkend']) {
+        const job = schedule.scheduledJobs[getShiftJobName(kind, shiftId)];
+        if (job) job.cancel();
+    }
+}
+
+function cancelBreakTimers(shiftId) {
+    for (const kind of ['brkwarn', 'brkend']) {
+        const job = schedule.scheduledJobs[getShiftJobName(kind, shiftId)];
+        if (job) job.cancel();
+    }
 }
 
 function getQuotaForMember(member, config) {
@@ -87,6 +201,42 @@ function getQuotaForMember(member, config) {
     }
 
     return bestQuota;
+}
+
+function scheduleLiveBoardUpdate(client, boardType) {
+    if (!client?.models?.['staff-management-system']?.['StatusListMessage']) return;
+    const key = `${client.guildID || 'default'}:${boardType}`;
+    const existing = boardDebounceTimers.get(key);
+    if (existing) clearTimeout(existing);
+
+    const timer = setTimeout(async () => {
+        boardDebounceTimers.delete(key);
+        try {
+            if (boardType === 'DUTY_LEADERBOARD') await updateLiveLeaderboard(client);
+            else if (boardType === 'DUTY_PANEL') await updateLiveDutyPanel(client);
+        } catch (e) {
+            client.logger?.error?.(`[Staff Management] Failed to update ${boardType}: ${e.message}`);
+        }
+    }, BOARD_DEBOUNCE_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    boardDebounceTimers.set(key, timer);
+}
+
+function formatEndReasonLabel(endReason) {
+    switch (endReason) {
+        case 'FORCE_END': return localize('staff-management-system', 'duty-end-reason-force');
+        case 'AUTO_MAX_DURATION': return localize('staff-management-system', 'duty-end-reason-auto-max');
+        case 'AUTO_MAX_BREAK': return localize('staff-management-system', 'duty-end-reason-auto-brk');
+        default: return localize('staff-management-system', 'duty-end-reason-manual');
+    }
+}
+
+function logRoleError(client, action, userId, err) {
+    client.logger?.warn?.(localize('staff-management-system', 'log-duty-role-fail', {
+        action,
+        user: userId,
+        error: err?.message || String(err)
+    }));
 }
 
 async function sendShiftEndDm(client, member, shift) {
@@ -111,8 +261,21 @@ async function sendShiftEndDm(client, member, shift) {
         )
     );
 
+    const payload = { embeds: [embed.toJSON()] };
+    if (shift.id) {
+        payload.components = [
+            new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId(`duty-mgmt_eos_${shift.id}`)
+                    .setLabel(localize('staff-management-system', 'btn-eos-details'))
+                    .setStyle(ButtonStyle.Secondary)
+                    .setEmoji('📋')
+            ).toJSON()
+        ];
+    }
+
     try {
-        await member.user.send({embeds: [embed.toJSON()]});
+        await member.user.send(payload);
     } catch (e) {
         client.logger.warn(localize('staff-management-system', 'log-duty-dm-fail', {
             user: member.user.tag,
@@ -280,28 +443,54 @@ async function buildDutyManagePayload(client, userId, shiftType, endedShift = nu
         .setThumbnail(user?.displayAvatarURL({ dynamic: true }) || null)
     );
 
+    const config = getConfig(client, 'shifts') || {};
+    const breaksEnabled = config.enableBreaks !== false;
+
     if (onDuty && activeShift) {
-        let elapsedSeconds;
-        if (onBreak && profile?.breakStartTime) {
-            elapsedSeconds = Math.max(
-                0,
-                Math.floor(
-                    (new Date(profile.breakStartTime).getTime() - new Date(activeShift.startTime).getTime()) / 1000
-                )
-            );
-        } else {
-            elapsedSeconds = Math.max(
-                0,
-                Math.floor((Date.now() - new Date(activeShift.startTime).getTime()) / 1000)
-            );
+        const elapsedSeconds = computeNetWorkedSeconds(activeShift, profile);
+        let quotaLine = '';
+
+        if (config.enableQuotas) {
+            const guild = client.guilds?.cache?.get?.(client.guildID);
+            const member = guild?.members?.fetch ? await guild.members.fetch(userId).catch(() => null) : null;
+            const quota = member ? getQuotaForMember(member, config) : null;
+            if (quota) {
+                const timeframe = config.quotaTimeframe || 'Weekly';
+                const cutoff = new Date();
+                if (timeframe === 'Weekly') cutoff.setDate(cutoff.getDate() - 7);
+                else cutoff.setMonth(cutoff.getMonth() - 1);
+
+                const recentShifts = await Shift.findAll({
+                    where: {
+                        userId,
+                        startTime: { [Op.gt]: cutoff },
+                        endTime: { [Op.not]: null },
+                        duration: { [Op.not]: null }
+                    }
+                });
+                const completedSec = recentShifts.reduce((sum, s) => sum + (parseInt(s.duration, 10) || 0), 0);
+                const totalWithActive = completedSec + elapsedSeconds;
+                const remainingSec = (quota.hours * 3600) - totalWithActive;
+                const timeframeLower = timeframe.toLowerCase();
+
+                quotaLine = remainingSec > 0
+                    ? `\n\n${localize('staff-management-system', 'duty-quota-remaining', {
+                        remaining: formatDuration(remainingSec),
+                        timeframe: timeframeLower
+                    })}`
+                    : `\n\n${localize('staff-management-system', 'duty-quota-reached', {
+                        timeframe: timeframeLower
+                    })}`;
+            }
         }
 
         embed.addFields({
             name: localize('staff-management-system', 'duty-shift-overview'),
             value:
                 `>>> **${localize('staff-management-system', 'label-started')}:** <t:${Math.floor(new Date(activeShift.startTime).getTime() / 1000)}:R>\n` +
-                `**${localize('staff-management-system', 'label-breaks')}:** ${activeShift.breakCount || 0}\n` +
-                `**${localize('staff-management-system', 'label-elapsed-time')}:** ${formatDuration(elapsedSeconds)}`
+                (breaksEnabled ? `**${localize('staff-management-system', 'label-breaks')}:** ${activeShift.breakCount || 0}\n` : '') +
+                `**${localize('staff-management-system', 'label-elapsed-time')}:** ${formatDuration(elapsedSeconds)}` +
+                quotaLine
         });
     } else if (endedShift) {
         embed.addFields({
@@ -322,26 +511,43 @@ async function buildDutyManagePayload(client, userId, shiftType, endedShift = nu
         });
     }
 
-    const row = new ActionRowBuilder().addComponents(
+    const buttons = [
         new ButtonBuilder()
             .setCustomId(`duty-mgmt_start_${userId}_${shiftType}`)
             .setLabel(localize('staff-management-system', 'btn-duty-on'))
             .setStyle(ButtonStyle.Success)
-            .setDisabled(onDuty),
-        new ButtonBuilder()
-            .setCustomId(`duty-mgmt_break_${userId}`)
-            .setLabel(onBreak
-                ? localize('staff-management-system', 'btn-duty-res')
-                : localize('staff-management-system', 'btn-duty-brk')
-            )
-            .setStyle(ButtonStyle.Secondary)
-            .setDisabled(!onDuty),
+            .setDisabled(onDuty)
+    ];
+    if (breaksEnabled) {
+        buttons.push(
+            new ButtonBuilder()
+                .setCustomId(`duty-mgmt_break_${userId}`)
+                .setLabel(onBreak
+                    ? localize('staff-management-system', 'btn-duty-res')
+                    : localize('staff-management-system', 'btn-duty-brk')
+                )
+                .setStyle(ButtonStyle.Secondary)
+                .setDisabled(!onDuty)
+        );
+    }
+    buttons.push(
         new ButtonBuilder()
             .setCustomId(`duty-mgmt_end_${userId}`)
             .setLabel(localize('staff-management-system', 'btn-duty-off'))
             .setStyle(ButtonStyle.Danger)
             .setDisabled(!onDuty)
     );
+    if (!onDuty && endedShift?.id) {
+        buttons.push(
+            new ButtonBuilder()
+                .setCustomId(`duty-mgmt_eos_${endedShift.id}`)
+                .setLabel(localize('staff-management-system', 'btn-eos-details'))
+                .setStyle(ButtonStyle.Secondary)
+                .setEmoji('📋')
+        );
+    }
+
+    const row = new ActionRowBuilder().addComponents(...buttons);
 
     return {
         embeds: [embed.toJSON()],
@@ -576,7 +782,29 @@ async function buildShiftHistoryPayload(client, userId, page = 1, shiftType) {
     };
 }
 
-async function buildDutyAdminPayload(client, targetMember, requestingMember) {
+function buildV2NoticePayload(colorKey, title, body, actionRows = []) {
+    const container = new ContainerBuilder()
+        .setAccentColor(parseEmbedColor(colorKey));
+
+    if (title) {
+        container.addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${title}`));
+        container.addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small));
+    }
+    if (body) {
+        container.addTextDisplayComponents(new TextDisplayBuilder().setContent(body));
+    }
+    if (actionRows.length > 0) {
+        container.addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small));
+        container.addActionRowComponents(...actionRows);
+    }
+
+    return {
+        components: [container.toJSON()],
+        flags: MessageFlags.IsComponentsV2
+    };
+}
+
+async function buildDutyAdminPayload(client, targetMember, requestingMember, notice = null) {
     const Profile = client.models['staff-management-system']['StaffProfile'];
     const Shift = client.models['staff-management-system']['StaffShift'];
 
@@ -589,13 +817,13 @@ async function buildDutyAdminPayload(client, targetMember, requestingMember) {
     let statusText, statusColor;
     if (onDuty && onBreak) {
         statusText = localize('staff-management-system', 'stat-brk');
-        statusColor = 'Yellow';
+        statusColor = 'YELLOW';
     } else if (onDuty) {
         statusText = localize('staff-management-system', 'stat-on');
-        statusColor = 'Green';
+        statusColor = 'GREEN';
     } else {
         statusText = localize('staff-management-system', 'stat-off');
-        statusColor = 'Red';
+        statusColor = 'RED';
     }
 
     const completedShifts = await Shift.findAll({
@@ -611,58 +839,132 @@ async function buildDutyAdminPayload(client, targetMember, requestingMember) {
         ? Math.floor(totalSeconds / totalShifts)
         : 0;
 
-    const embed = applyFooter(client, new EmbedBuilder()
-        .setTitle(localize('staff-management-system', 'duty-adm-title', {
-            user: targetUser.username
-        }))
-        .setColor(statusColor)
-        .setThumbnail(targetUser.displayAvatarURL({ dynamic: true }))
-        .setDescription(`**${statusText}**`)
-        .addFields(
-            {
-                name: localize('staff-management-system', 'duty-stats'),
-                value: localize('staff-management-system', 'duty-stat-desc', {
-                    duration: formatDuration(totalSeconds),
-                    count: totalShifts,
-                    average: formatDuration(avgSeconds)
-                })
-            }
-        )
-    );
-
     const generalConfig = client.configurations['staff-management-system']['configuration'];
     const isManagement = requestingMember.roles.cache.some(r => (generalConfig.managementRoles || []).includes(r.id)) || requestingMember.permissions.has('Administrator');
 
-    const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-            .setCustomId(`duty-mgmt_admin-forceend_${targetUser.id}`)
-            .setLabel(localize('staff-management-system', 'btn-f-off'))
-            .setEmoji('🔴')
-            .setStyle(ButtonStyle.Danger)
-            .setDisabled(!onDuty),
-        new ButtonBuilder()
-            .setCustomId(`duty-mgmt_admin-voidactive_${targetUser.id}`)
-            .setLabel(localize('staff-management-system', 'btn-v-act'))
-            .setEmoji('🗑️')
-            .setStyle(ButtonStyle.Danger)
-            .setDisabled(!onDuty),
-        new ButtonBuilder()
-            .setCustomId(`duty-mgmt_admin-addtime_${targetUser.id}`)
-            .setLabel(localize('staff-management-system', 'btn-add-t'))
-            .setEmoji('⏱️')
-            .setStyle(ButtonStyle.Success),
-        new ButtonBuilder()
-            .setCustomId(`duty-mgmt_admin-voidall_${targetUser.id}`)
-            .setLabel(localize('staff-management-system', 'btn-v-all'))
-            .setEmoji('⚠️')
-            .setStyle(ButtonStyle.Danger)
-            .setDisabled(!isManagement)
+    const titleText = localize('staff-management-system', 'duty-adm-title', {
+        user: targetUser.username
+    });
+    const avatarUrl = targetUser.displayAvatarURL?.({ dynamic: true });
+
+    const container = new ContainerBuilder()
+        .setAccentColor(parseEmbedColor(statusColor));
+
+    const headerSection = new SectionBuilder()
+        .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent(`# ${titleText}\n**${statusText}**`)
+        );
+    if (avatarUrl) {
+        headerSection.setThumbnailAccessory(new ThumbnailBuilder().setURL(avatarUrl));
+    }
+    container.addSectionComponents(headerSection);
+
+    if (notice) {
+        container.addSeparatorComponents(new SeparatorBuilder().setDivider(false).setSpacing(SeparatorSpacingSize.Small));
+        container.addTextDisplayComponents(new TextDisplayBuilder().setContent(notice));
+    }
+
+    container.addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small));
+    container.addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(
+            `### ${localize('staff-management-system', 'duty-stats')}\n` +
+            localize('staff-management-system', 'duty-stat-desc', {
+                duration: formatDuration(totalSeconds),
+                count: totalShifts,
+                average: formatDuration(avgSeconds)
+            })
+        )
     );
 
+    const options = [];
+    if (onDuty) {
+        options.push(
+            {
+                label: localize('staff-management-system', 'btn-f-off'),
+                description: localize('staff-management-system', 'adm-opt-forceend-desc'),
+                value: 'forceend',
+                emoji: '🔴'
+            },
+            {
+                label: localize('staff-management-system', 'btn-v-act'),
+                description: localize('staff-management-system', 'adm-opt-voidactive-desc'),
+                value: 'voidactive',
+                emoji: '🗑️'
+            }
+        );
+    }
+    options.push(
+        {
+            label: localize('staff-management-system', 'btn-add-t'),
+            description: localize('staff-management-system', 'adm-opt-addtime-desc'),
+            value: 'addtime',
+            emoji: '➕'
+        },
+        {
+            label: localize('staff-management-system', 'btn-rem-t'),
+            description: localize('staff-management-system', 'adm-opt-removetime-desc'),
+            value: 'removetime',
+            emoji: '➖'
+        }
+    );
+    if (isManagement) {
+        options.push({
+            label: localize('staff-management-system', 'btn-v-all'),
+            description: localize('staff-management-system', 'adm-opt-voidall-desc'),
+            value: 'voidall',
+            emoji: '⚠️'
+        });
+    }
+
+    const selectRow = new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+            .setCustomId(`duty-mgmt_admin-select_${targetUser.id}`)
+            .setPlaceholder(localize('staff-management-system', 'adm-select-ph'))
+            .addOptions(options)
+    );
+
+    container.addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small));
+    container.addActionRowComponents(selectRow);
+
     return {
-        embeds: [embed.toJSON()],
-        components: [row.toJSON()]
+        components: [container.toJSON()],
+        flags: MessageFlags.IsComponentsV2
     };
+}
+
+async function handleDutyAdminSelect(client, interaction) {
+    const permCheck = checkDutyAdminPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const targetUserId = interaction.customId.split('_')[2];
+    const selected = interaction.values?.[0];
+    const wrap = (action) => ({
+        customId: `duty-mgmt_${action}_${targetUserId}`,
+        fields: interaction.fields,
+        guild: interaction.guild,
+        member: interaction.member,
+        user: interaction.user,
+        deferred: interaction.deferred,
+        replied: interaction.replied,
+        showModal: (...args) => interaction.showModal(...args),
+        deferUpdate: (...args) => interaction.deferUpdate(...args),
+        editReply: (...args) => interaction.editReply(...args),
+        followUp: (...args) => interaction.followUp(...args),
+        reply: (...args) => interaction.reply(...args)
+    });
+
+    if (selected === 'addtime') return handleDutyAdminAddTimeButton(client, wrap('admin-addtime'));
+    if (selected === 'removetime') return handleDutyAdminRemoveTimeButton(client, wrap('admin-removetime'));
+    if (selected === 'voidall') return handleDutyAdminVoidAll(client, wrap('admin-voidall'));
+
+    if (selected === 'forceend') {
+        await interaction.deferUpdate();
+        return handleDutyAdminForceEnd(client, wrap('admin-forceend'));
+    }
+    if (selected === 'voidactive') {
+        await interaction.deferUpdate();
+        return handleDutyAdminVoidActive(client, wrap('admin-voidactive'));
+    }
 }
 
 // ----- Button handlers -----
@@ -687,21 +989,29 @@ async function handleDutyStartButton(client, interaction) {
     });
 
     const startTime = new Date();
-    await Shift.create({
+    const createdShift = await Shift.create({
         userId,
         startTime,
-        type: shiftType
+        type: shiftType,
+        breaks: '[]',
+        totalBreakSeconds: 0,
+        autoEndCheckSent: false
     });
     await Profile.upsert({
         userId,
         onDuty: true,
         onBreak: false,
+        breakStartTime: null,
         lastClockIn: startTime
     });
 
     if (config.onDutyRole) {
         const member = await interaction.guild.members.fetch(userId).catch(() => null);
-        if (member) await member.roles.add(config.onDutyRole).catch(() => {});
+        if (member) await member.roles.add(config.onDutyRole).catch(e => logRoleError(client, 'add', userId, e));
+    }
+
+    if (createdShift?.id) {
+        scheduleShiftTimers(client, { ...createdShift, id: createdShift.id, userId, startTime, type: shiftType, autoEndCheckSent: false });
     }
 
     await logShiftChange(client, 'start', {
@@ -710,6 +1020,8 @@ async function handleDutyStartButton(client, interaction) {
         shiftType,
         startTime
     });
+
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
 
     const payload = await buildDutyManagePayload(client, userId, shiftType);
     return interaction.editReply(payload);
@@ -722,6 +1034,14 @@ async function handleDutyBreakButton(client, interaction) {
         flags: MessageFlags.Ephemeral
     });
 
+    const config = getConfig(client, 'shifts') || {};
+    if (config.enableBreaks === false) {
+        return interaction.followUp({
+            content: localize('staff-management-system', 'err-breaks-dis'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
     const Profile = client.models['staff-management-system']['StaffProfile'];
     const Shift = client.models['staff-management-system']['StaffShift'];
     const profile = await Profile.findByPk(userId);
@@ -732,61 +1052,85 @@ async function handleDutyBreakButton(client, interaction) {
     });
 
     const activeShift = await Shift.findOne({
-        where: {userId, endTime: null}
+        where: { userId, endTime: null }
     });
     const shiftType = activeShift?.type || 'Staff';
-
+    const now = new Date();
     const nowOnBreak = !profile.onBreak;
+
+    if (nowOnBreak && activeShift) {
+        if (config.maxBreakCount > 0 && (activeShift.breakCount || 0) >= config.maxBreakCount) {
+            return interaction.followUp({
+                content: localize('staff-management-system', 'err-brk-max-count', { max: config.maxBreakCount }),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        const totalBreakSec = parseInt(activeShift.totalBreakSeconds, 10) || 0;
+        if (config.maxTotalBreakDuration > 0 && totalBreakSec >= config.maxTotalBreakDuration * 60) {
+            return interaction.followUp({
+                content: localize('staff-management-system', 'err-brk-max-total', { max: config.maxTotalBreakDuration }),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        const workedSec = computeNetWorkedSeconds(activeShift, profile, now);
+        if (config.minDutyTimeBeforeBreak > 0 && workedSec < config.minDutyTimeBeforeBreak * 60) {
+            const waitMs = config.minDutyTimeBeforeBreak * 60 * 1000 - workedSec * 1000;
+            return interaction.followUp({
+                content: localize('staff-management-system', 'err-brk-min-duty', {
+                    min: config.minDutyTimeBeforeBreak,
+                    at: dateToDiscordTimestamp(new Date(now.getTime() + waitMs), 'R')
+                }),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        const lastEndMs = getLastBreakEndMs(activeShift);
+        if (config.breakCooldown > 0 && lastEndMs && (now.getTime() - lastEndMs) < config.breakCooldown * 60 * 1000) {
+            const allowedAt = new Date(lastEndMs + config.breakCooldown * 60 * 1000);
+            return interaction.followUp({
+                content: localize('staff-management-system', 'err-brk-cooldown', {
+                    at: dateToDiscordTimestamp(allowedAt, 'R')
+                }),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+    }
+
     let breakCount = activeShift?.breakCount || 0;
     if (nowOnBreak && activeShift) {
         breakCount = breakCount + 1;
-        await activeShift.update({
-            breakCount
-        });
+        await activeShift.update({ breakCount });
+        activeShift.breakCount = breakCount;
     }
     if (!nowOnBreak && profile.breakStartTime && activeShift) {
-        await applyBreakElapsedToShift(activeShift, profile.breakStartTime);
+        await applyBreakElapsedToShift(activeShift, profile.breakStartTime, now);
+        cancelBreakTimers(activeShift.id);
     }
 
-    const elapsedSeconds = activeShift
-        ? Math.max(
-            0,
-            Math.floor(
-                ((nowOnBreak ? new Date() : new Date(profile.breakStartTime || Date.now())).getTime() -
-                    new Date(activeShift.startTime).getTime()) / 1000
-            )
-        )
-        : 0;
-
-    const breakStartTime = nowOnBreak ? new Date() : null;
+    const elapsedSeconds = activeShift ? computeNetWorkedSeconds(activeShift, profile, now) : 0;
+    const breakStartTime = nowOnBreak ? now : null;
     await Profile.update({
         onBreak: nowOnBreak,
         breakStartTime
     }, {
-        where: {userId}
+        where: { userId }
     });
 
-    if (activeShift) {
-        if (nowOnBreak) {
-            await logShiftChange(client, 'break', {
-                userId,
-                targetUser: interaction.user,
-                shiftType,
-                startTime: activeShift.startTime,
-                breakCount: activeShift.breakCount || 0,
-                elapsedSeconds
-            });
-        } else {
-            await logShiftChange(client, 'resume', {
-                userId,
-                targetUser: interaction.user,
-                shiftType,
-                startTime: activeShift.startTime,
-                breakCount: activeShift.breakCount || 0,
-                elapsedSeconds
-            });
-        }
+    if (activeShift && nowOnBreak) {
+        scheduleBreakTimers(client, activeShift, breakStartTime);
     }
+
+    if (activeShift) {
+        await logShiftChange(client, nowOnBreak ? 'break' : 'resume', {
+            userId,
+            targetUser: interaction.user,
+            shiftType,
+            startTime: activeShift.startTime,
+            breakCount: activeShift.breakCount || 0,
+            elapsedSeconds
+        });
+    }
+
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
 
     const payload = await buildDutyManagePayload(client, userId, shiftType);
     return interaction.editReply(payload);
@@ -799,7 +1143,7 @@ async function handleDutyEndButton(client, interaction) {
         flags: MessageFlags.Ephemeral
     });
 
-    const config = getConfig(client, 'shifts');
+    const config = getConfig(client, 'shifts') || {};
     const Profile = client.models['staff-management-system']['StaffProfile'];
     const Shift = client.models['staff-management-system']['StaffShift'];
 
@@ -815,54 +1159,18 @@ async function handleDutyEndButton(client, interaction) {
     let endedShiftForDisplay = null;
 
     for (const activeShift of activeShifts) {
-        if (profile.onBreak && profile.breakStartTime) {
-            await applyBreakElapsedToShift(activeShift, profile.breakStartTime);
-        }
-
-        const endTime = new Date();
-        const durationSeconds = Math.floor(
-            (endTime.getTime() - new Date(activeShift.startTime).getTime()) / 1000
-        );
-
-        if (config.minShiftDuration && (durationSeconds / 60) < config.minShiftDuration) {
-            await activeShift.destroy();
-            discardedForMinimum = true;
-        } else {
-            await activeShift.update({
-                endTime,
-                duration: durationSeconds
-            });
-            endedShiftForDisplay = activeShift;
-        }
-    }
-
-    await Profile.update({
-        onDuty: false,
-        onBreak: false,
-        breakStartTime: null
-    }, {
-        where: {userId}
-    });
-
-    const member = await interaction.guild.members.fetch(userId).catch(() => null);
-    if (config.onDutyRole && member) {
-        await member.roles.remove(config.onDutyRole).catch(() => {
+        const res = await finalizeActiveShift(client, activeShift, profile, {
+            endReason: 'MANUAL',
+            enforceMinDuration: true,
+            guild: interaction.guild,
+            targetUser: interaction.user
         });
-    }
-    if (member && endedShiftForDisplay) {
-        await sendShiftEndDm(client, member, endedShiftForDisplay);
+        if (res.discarded) discardedForMinimum = true;
+        else if (res.shift) endedShiftForDisplay = res.shift;
     }
 
-    if (endedShiftForDisplay) {
-        await logShiftChange(client, 'end', {
-            userId,
-            targetUser: interaction.user,
-            shiftType: endedShiftForDisplay.type || shiftType,
-            startTime: endedShiftForDisplay.startTime,
-            endTime: endedShiftForDisplay.endTime,
-            breakCount: endedShiftForDisplay.breakCount || 0,
-            durationSeconds: parseInt(endedShiftForDisplay.duration) || 0
-        });
+    if (activeShifts.length === 0) {
+        await Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { userId } });
     }
 
     const payload = await buildDutyManagePayload(client, userId, shiftType, endedShiftForDisplay);
@@ -923,63 +1231,43 @@ async function handleDutyAdminForceEnd(client, interaction) {
     if (permCheck) return permCheck;
 
     const targetUserId = interaction.customId.split('_')[2];
-    const config = getConfig(client, 'shifts');
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'DUTY_ADMIN_ADJUST',
+        targetId: targetUserId,
+        summary: `Force-ended active shift(s) for <@${targetUserId}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.editReply(buildV2NoticePayload('RED', null, arCheck.message));
+    }
+
     const Profile = client.models['staff-management-system']['StaffProfile'];
     const Shift = client.models['staff-management-system']['StaffShift'];
     const profile = await Profile.findByPk(targetUserId);
-    let endedShiftForDisplay = null;
 
     const activeShifts = await Shift.findAll({
-        where: {userId: targetUserId, endTime: null}
+        where: { userId: targetUserId, endTime: null }
     });
     for (const activeShift of activeShifts) {
-        if (profile?.onBreak && profile.breakStartTime) {
-            await applyBreakElapsedToShift(activeShift, profile.breakStartTime);
-        }
-
-        const endTime = new Date();
-        const durationSeconds = Math.floor(
-            (endTime.getTime() - new Date(activeShift.startTime).getTime()) / 1000
-        );
-
-        await activeShift.update({
-            endTime,
-            duration: durationSeconds
-        });
-        endedShiftForDisplay = activeShift;
-    }
-
-    await Profile.update({
-        onDuty: false,
-        onBreak: false,
-        breakStartTime: null
-    }, {
-        where: {userId: targetUserId}
-    });
-    if (config.onDutyRole) {
-        const member = await interaction.guild.members.fetch(targetUserId).catch(() => null);
-        if (member) await member.roles.remove(config.onDutyRole).catch(() => {});
-    }
-
-    if (endedShiftForDisplay) {
-        await logShiftChange(client, 'end', {
-            userId: targetUserId,
-            shiftType: endedShiftForDisplay.type || 'Staff',
-            startTime: endedShiftForDisplay.startTime,
-            endTime: endedShiftForDisplay.endTime,
-            breakCount: endedShiftForDisplay.breakCount || 0,
-            durationSeconds: parseInt(endedShiftForDisplay.duration) || 0,
+        await finalizeActiveShift(client, activeShift, profile, {
+            endReason: 'FORCE_END',
+            enforceMinDuration: false,
+            guild: interaction.guild,
             executorId: interaction.user.id
         });
+    }
+    if (activeShifts.length === 0) {
+        await Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { userId: targetUserId } });
     }
 
     const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
     if (!targetMember) {
-        return interaction.editReply({
-            content: localize('staff-management-system', 'duty-admin-target-left'),
-            embeds: [],
-            components: []
-        });
+        return interaction.editReply(buildV2NoticePayload(
+            'ORANGE',
+            null,
+            localize('staff-management-system', 'duty-admin-target-left')
+        ));
     }
 
     const payload = await buildDutyAdminPayload(client, targetMember, interaction.member);
@@ -991,6 +1279,17 @@ async function handleDutyAdminVoidActive(client, interaction) {
     if (permCheck) return permCheck;
 
     const targetUserId = interaction.customId.split('_')[2];
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'DUTY_ADMIN_ADJUST',
+        targetId: targetUserId,
+        summary: `Voided active shift(s) for <@${targetUserId}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.editReply(buildV2NoticePayload('RED', null, arCheck.message));
+    }
+
     const config = getConfig(client, 'shifts');
     const Profile = client.models['staff-management-system']['StaffProfile'];
     const Shift = client.models['staff-management-system']['StaffShift'];
@@ -1002,22 +1301,28 @@ async function handleDutyAdminVoidActive(client, interaction) {
         },
         order: [['startTime', 'DESC']]
     });
-    const shiftForLog = activeShifts.length > 0
-        ? activeShifts[0]
-        : null;
-    for (const activeShift of activeShifts) await activeShift.destroy();
+    const shiftForLog = activeShifts.length > 0 ? activeShifts[0] : null;
+    for (const activeShift of activeShifts) {
+        if (activeShift.id) cancelShiftTimers(activeShift.id);
+        await activeShift.destroy();
+    }
 
     await Profile.update({
         onDuty: false,
         onBreak: false,
         breakStartTime: null
     }, {
-        where: {userId: targetUserId}
+        where: { userId: targetUserId }
     });
     if (config.onDutyRole) {
         const member = await interaction.guild.members.fetch(targetUserId).catch(() => null);
-        if (member) await member.roles.remove(config.onDutyRole).catch(() => {});
+        if (member) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', targetUserId, e));
     }
+
+    client.logger?.info?.(localize('staff-management-system', 'log-void-active', {
+        target: targetUserId,
+        admin: interaction.user.tag || interaction.user.id
+    }));
 
     if (shiftForLog) {
         await logShiftChange(client, 'void', {
@@ -1029,13 +1334,15 @@ async function handleDutyAdminVoidActive(client, interaction) {
         });
     }
 
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+
     const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
     if (!targetMember) {
-        return interaction.editReply({
-            content: localize('staff-management-system', 'duty-admin-target-left'),
-            embeds: [],
-            components: []
-        });
+        return interaction.editReply(buildV2NoticePayload(
+            'ORANGE',
+            null,
+            localize('staff-management-system', 'duty-admin-target-left')
+        ));
     }
 
     const payload = await buildDutyAdminPayload(client, targetMember, interaction.member);
@@ -1090,9 +1397,25 @@ async function handleDutyAdminVoidAllSubmit(client, interaction) {
         });
     }
 
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'DUTY_ADMIN_ADJUST',
+        targetId: targetUserId,
+        summary: `Voided all shifts for <@${targetUserId}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+    }
+
     const config = getConfig(client, 'shifts');
     const Profile = client.models['staff-management-system']['StaffProfile'];
     const Shift = client.models['staff-management-system']['StaffShift'];
+
+    const activeShifts = await Shift.findAll({ where: { userId: targetUserId, endTime: null } });
+    for (const s of activeShifts) {
+        if (s.id) cancelShiftTimers(s.id);
+    }
 
     await Shift.destroy({
         where: {userId: targetUserId}
@@ -1107,12 +1430,15 @@ async function handleDutyAdminVoidAllSubmit(client, interaction) {
 
     if (config.onDutyRole) {
         const member = await interaction.guild.members.fetch(targetUserId).catch(() => null);
-        if (member) await member.roles.remove(config.onDutyRole).catch(() => {});
+        if (member) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', targetUserId, e));
     }
+
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+    scheduleLiveBoardUpdate(client, 'DUTY_LEADERBOARD');
 
     client.logger.info(localize('staff-management-system', 'log-void-all', {
         target: targetUserId,
-        admin: interaction.user.id
+        admin: interaction.user.tag || interaction.user.id
     }));
 
     return interaction.reply({
@@ -1190,6 +1516,17 @@ async function handleDutyAdminAddTimeSubmit(client, interaction) {
         });
     }
 
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'DUTY_ADMIN_ADJUST',
+        targetId: targetUserId,
+        summary: `Added ${minutes}m of ${shiftType} duty time to <@${targetUserId}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+    }
+
     const Shift = client.models['staff-management-system']['StaffShift'];
 
     const durationSeconds = minutes * 60;
@@ -1203,6 +1540,8 @@ async function handleDutyAdminAddTimeSubmit(client, interaction) {
         duration: durationSeconds,
         type: shiftType
     });
+
+    scheduleLiveBoardUpdate(client, 'DUTY_LEADERBOARD');
 
     client.logger.info(localize('staff-management-system', 'log-add-time', {
         admin: interaction.user.tag,
@@ -1222,7 +1561,7 @@ async function handleDutyAdminAddTimeSubmit(client, interaction) {
     const payload = await buildDutyAdminPayload(client, targetMember, interaction.member);
     return interaction.reply({
         ...payload,
-        flags: MessageFlags.Ephemeral
+        flags: MessageFlags.Ephemeral | (payload.flags || 0)
     });
 }
 
@@ -1338,18 +1677,7 @@ async function buildActiveShiftsPayload(client) {
             for (const shift of grouped[type]) {
                 const profile = profileMap.get(shift.userId);
                 const isOnBreak = profile?.onBreak && profile?.breakStartTime;
-
-                let elapsed;
-                if (isOnBreak) {
-                    elapsed = Math.floor(
-                        (new Date(profile.breakStartTime).getTime() - new Date(shift.startTime).getTime()) / 1000
-                    );
-                } else {
-                    elapsed = Math.floor(
-                        (Date.now() - new Date(shift.startTime).getTime()) / 1000
-                    );
-                }
-
+                const elapsed = computeNetWorkedSeconds(shift, profile);
                 const breakSuffix = isOnBreak
                     ? ` (${localize('staff-management-system', 'stat-brk')})`
                     : '';
@@ -1366,18 +1694,7 @@ async function buildActiveShiftsPayload(client) {
         for (const shift of shifts) {
             const profile = profileMap.get(shift.userId);
             const isOnBreak = profile?.onBreak && profile?.breakStartTime;
-
-            let elapsed;
-            if (isOnBreak) {
-                elapsed = Math.floor(
-                    (new Date(profile.breakStartTime).getTime() - new Date(shift.startTime).getTime()) / 1000
-                );
-            } else {
-                elapsed = Math.floor(
-                    (Date.now() - new Date(shift.startTime).getTime()) / 1000
-                );
-            }
-
+            const elapsed = computeNetWorkedSeconds(shift, profile);
             const breakSuffix = isOnBreak
                 ? ` (${localize('staff-management-system', 'stat-brk')})`
                 : '';
@@ -1394,10 +1711,1929 @@ async function buildActiveShiftsPayload(client) {
     };
 }
 
+// ----- Shared shift finalization & timers -----
+async function finalizeActiveShift(client, activeShift, profile = null, opts = {}) {
+    const config = getConfig(client, 'shifts') || {};
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+    const endReason = opts.endReason || 'MANUAL';
+    const enforceMinDuration = Boolean(opts.enforceMinDuration);
+    const countTowardTime = opts.countTowardTime !== false;
+    const now = opts.now || new Date();
+    const guild = opts.guild || client.guilds?.cache?.get?.(client.guildID) || null;
+
+    if (activeShift.id) cancelShiftTimers(activeShift.id);
+
+    const activeProfile = profile || await Profile.findByPk(activeShift.userId);
+    if (activeProfile?.onBreak && activeProfile?.breakStartTime) {
+        await applyBreakElapsedToShift(activeShift, activeProfile.breakStartTime, now);
+    }
+
+    const durationSeconds = computeNetWorkedSeconds(
+        activeShift,
+        { ...(activeProfile || {}), onBreak: false, breakStartTime: null },
+        now
+    );
+
+    const minShiftMinutes = Number(config.minShiftDuration) || 0;
+    if (enforceMinDuration && minShiftMinutes > 0 && durationSeconds < minShiftMinutes * 60) {
+        await activeShift.destroy();
+        await Profile.update(
+            { onDuty: false, onBreak: false, breakStartTime: null },
+            { where: { userId: activeShift.userId } }
+        );
+        if (config.onDutyRole && guild) {
+            const member = await guild.members.fetch(activeShift.userId).catch(() => null);
+            if (member) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', activeShift.userId, e));
+        }
+        scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+        return { discarded: true, countTowardTime: true, shift: null, durationSeconds };
+    }
+
+    if (!countTowardTime) {
+        await activeShift.destroy();
+        await Profile.update(
+            { onDuty: false, onBreak: false, breakStartTime: null },
+            { where: { userId: activeShift.userId } }
+        );
+        let member = null;
+        if (guild) {
+            member = await guild.members.fetch(activeShift.userId).catch(() => null);
+            if (member && config.onDutyRole) {
+                await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', activeShift.userId, e));
+            }
+        }
+        if (member?.user) {
+            await member.user.send({
+                content: localize('staff-management-system', 'dm-auto-end-discarded', {
+                    type: activeShift.type || 'Staff',
+                    reason: formatEndReasonLabel(endReason)
+                })
+            }).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-duty-dm-fail', {
+                user: member.user.tag || activeShift.userId,
+                error: e.message
+            })));
+        }
+        await logShiftChange(client, 'void', {
+            userId: activeShift.userId,
+            targetUser: opts.targetUser || member?.user,
+            shiftType: activeShift.type || 'Staff',
+            startTime: activeShift.startTime,
+            breakCount: activeShift.breakCount || 0,
+            executorId: opts.executorId || client.user?.id || activeShift.userId
+        });
+        scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+        return { discarded: true, countTowardTime: false, shift: null, durationSeconds };
+    }
+
+    await activeShift.update({
+        endTime: now,
+        duration: durationSeconds,
+        endReason
+    });
+    activeShift.endTime = now;
+    activeShift.duration = durationSeconds;
+    activeShift.endReason = endReason;
+
+    await Profile.update(
+        { onDuty: false, onBreak: false, breakStartTime: null },
+        { where: { userId: activeShift.userId } }
+    );
+
+    let member = null;
+    if (guild) {
+        member = await guild.members.fetch(activeShift.userId).catch(() => null);
+        if (member) {
+            if (config.onDutyRole) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', activeShift.userId, e));
+            await sendShiftEndDm(client, member, activeShift);
+        }
+    }
+
+    await logShiftChange(client, 'end', {
+        userId: activeShift.userId,
+        targetUser: opts.targetUser || member?.user,
+        shiftType: activeShift.type || 'Staff',
+        startTime: activeShift.startTime,
+        endTime: now,
+        breakCount: activeShift.breakCount || 0,
+        durationSeconds,
+        executorId: opts.executorId || null
+    });
+
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+    scheduleLiveBoardUpdate(client, 'DUTY_LEADERBOARD');
+
+    return { discarded: false, countTowardTime: true, shift: activeShift, durationSeconds };
+}
+
+async function sendAutoEndCheckinDm(client, shift, autoEndAt) {
+    if (!shift?.id) return;
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const fresh = await Shift.findByPk(shift.id);
+    if (!fresh || fresh.endTime || fresh.autoEndCheckSent) return;
+
+    await fresh.update({ autoEndCheckSent: true });
+    const user = await client.users.fetch(fresh.userId).catch(() => null);
+    if (!user) return;
+
+    const embed = applyFooter(client, new EmbedBuilder()
+        .setTitle(localize('staff-management-system', 'duty-checkin-title'))
+        .setColor('Yellow')
+        .setDescription(localize('staff-management-system', 'duty-checkin-desc', {
+            type: fresh.type || 'Staff',
+            at: dateToDiscordTimestamp(autoEndAt, 'R')
+        }))
+    );
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`duty-mgmt_checkin_${fresh.id}`)
+            .setLabel(localize('staff-management-system', 'btn-still-on-duty'))
+            .setStyle(ButtonStyle.Success)
+            .setEmoji('✅')
+    );
+
+    await user.send({ embeds: [embed.toJSON()], components: [row.toJSON()] }).catch(e => {
+        client.logger?.warn?.(localize('staff-management-system', 'log-duty-dm-fail', {
+            user: user.tag || fresh.userId,
+            error: e.message
+        }));
+    });
+}
+
+async function handleAutoEndShift(client, shiftId) {
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+    const config = getConfig(client, 'shifts') || {};
+
+    const shift = await Shift.findByPk(shiftId);
+    if (!shift || shift.endTime) return;
+
+    const profile = await Profile.findByPk(shift.userId);
+    await finalizeActiveShift(client, shift, profile, {
+        endReason: 'AUTO_MAX_DURATION',
+        enforceMinDuration: false,
+        countTowardTime: config.autoEndCountsTowardTime !== false
+    });
+}
+
+function scheduleShiftTimers(client, shift, anchorTime = null) {
+    if (!shift?.id || shift.endTime) return;
+    cancelShiftTimers(shift.id);
+
+    const config = getConfig(client, 'shifts') || {};
+    const autoEndHours = Number(config.autoEndShiftHours) || 0;
+    if (autoEndHours <= 0) return;
+
+    const anchorMs = new Date(anchorTime || shift.startTime).getTime();
+    if (!Number.isFinite(anchorMs)) return;
+
+    const autoEndAt = new Date(anchorMs + autoEndHours * 60 * 60 * 1000);
+    const nowMs = Date.now();
+
+    if (autoEndAt.getTime() <= nowMs) {
+        handleAutoEndShift(client, shift.id).catch(e => {
+            client.logger?.error?.(`[Staff Management] Failed to auto-end shift ${shift.id}: ${e.message}`);
+        });
+        return;
+    }
+
+    schedule.scheduleJob(getShiftJobName('autoend', shift.id), autoEndAt, async () => {
+        try {
+            await handleAutoEndShift(client, shift.id);
+        } catch (e) {
+            client.logger?.error?.(`[Staff Management] Failed to auto-end shift ${shift.id}: ${e.message}`);
+        }
+    });
+
+    if (!shift.autoEndCheckSent) {
+        const checkInAt = new Date(autoEndAt.getTime() - 15 * 60 * 1000);
+        if (checkInAt.getTime() <= nowMs) {
+            sendAutoEndCheckinDm(client, shift, autoEndAt).catch(e => client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
+                context: `auto-end check-in DM for shift ${shift.id}`,
+                error: e.message
+            })));
+        } else {
+            schedule.scheduleJob(getShiftJobName('checkin', shift.id), checkInAt, async () => {
+                try {
+                    await sendAutoEndCheckinDm(client, shift, autoEndAt);
+                } catch (e) {
+                    client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
+                        context: `auto-end check-in DM for shift ${shift.id}`,
+                        error: e.message
+                    }));
+                }
+            });
+        }
+    }
+}
+
+async function handleBreakLimitReached(client, shiftId) {
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+    const config = getConfig(client, 'shifts') || {};
+
+    const shift = await Shift.findByPk(shiftId);
+    if (!shift || shift.endTime) return;
+    const profile = await Profile.findByPk(shift.userId);
+    if (!profile?.onDuty || !profile?.onBreak) return;
+
+    if (config.maxBreakAction === 'Auto-end shift') {
+        await finalizeActiveShift(client, shift, profile, {
+            endReason: 'AUTO_MAX_BREAK',
+            enforceMinDuration: false
+        });
+        return;
+    }
+
+    const now = new Date();
+    if (profile.breakStartTime) {
+        await applyBreakElapsedToShift(shift, profile.breakStartTime, now);
+    }
+    await Profile.update({ onBreak: false, breakStartTime: null }, { where: { userId: shift.userId } });
+
+    const elapsedSeconds = computeNetWorkedSeconds(shift, { ...profile, onBreak: false, breakStartTime: null }, now);
+    const user = await client.users.fetch(shift.userId).catch(() => null);
+    if (user) {
+        await user.send({
+            content: localize('staff-management-system', 'dm-brk-auto-resume', {
+                type: shift.type || 'Staff'
+            })
+        }).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-duty-dm-fail', {
+            user: user.tag || shift.userId,
+            error: e.message
+        })));
+    }
+
+    await logShiftChange(client, 'resume', {
+        userId: shift.userId,
+        targetUser: user,
+        shiftType: shift.type || 'Staff',
+        startTime: shift.startTime,
+        breakCount: shift.breakCount || 0,
+        elapsedSeconds
+    });
+
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+}
+
+function scheduleBreakTimers(client, shift, breakStartTime) {
+    if (!shift?.id || !breakStartTime) return;
+    cancelBreakTimers(shift.id);
+
+    const config = getConfig(client, 'shifts') || {};
+    if (config.enableBreaks === false) return;
+
+    const singleLimitMs = config.maxBreakDuration > 0
+        ? config.maxBreakDuration * 60 * 1000
+        : Infinity;
+    const totalUsedMs = (parseInt(shift.totalBreakSeconds, 10) || 0) * 1000;
+    const totalRemainingMs = config.maxTotalBreakDuration > 0
+        ? Math.max(0, config.maxTotalBreakDuration * 60 * 1000 - totalUsedMs)
+        : Infinity;
+
+    const limitMs = Math.min(singleLimitMs, totalRemainingMs);
+    if (!Number.isFinite(limitMs)) return;
+
+    const endBreakAt = new Date(new Date(breakStartTime).getTime() + limitMs);
+    const nowMs = Date.now();
+
+    if (endBreakAt.getTime() <= nowMs) {
+        handleBreakLimitReached(client, shift.id).catch(e => {
+            client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
+                context: `break limit handling for shift ${shift.id}`,
+                error: e.message
+            }));
+        });
+        return;
+    }
+
+    schedule.scheduleJob(getShiftJobName('brkend', shift.id), endBreakAt, async () => {
+        try {
+            await handleBreakLimitReached(client, shift.id);
+        } catch (e) {
+            client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
+                context: `break limit handling for shift ${shift.id}`,
+                error: e.message
+            }));
+        }
+    });
+
+    const warnMinutes = Number(config.breakWarningMinutes) || 0;
+    if (warnMinutes > 0) {
+        const warnAt = new Date(endBreakAt.getTime() - warnMinutes * 60 * 1000);
+        if (warnAt.getTime() > nowMs && warnAt.getTime() < endBreakAt.getTime()) {
+            schedule.scheduleJob(getShiftJobName('brkwarn', shift.id), warnAt, async () => {
+                try {
+                    const Shift = client.models['staff-management-system']['StaffShift'];
+                    const Profile = client.models['staff-management-system']['StaffProfile'];
+                    const fresh = await Shift.findByPk(shift.id);
+                    if (!fresh || fresh.endTime) return;
+                    const prof = await Profile.findByPk(fresh.userId);
+                    if (!prof?.onDuty || !prof?.onBreak) return;
+
+                    const user = await client.users.fetch(fresh.userId).catch(() => null);
+                    if (!user) return;
+                    const actionLabel = config.maxBreakAction === 'Auto-end shift'
+                        ? localize('staff-management-system', 'duty-brk-act-end')
+                        : localize('staff-management-system', 'duty-brk-act-resume');
+                    await user.send({
+                        content: localize('staff-management-system', 'dm-brk-warning', {
+                            at: dateToDiscordTimestamp(endBreakAt, 'R'),
+                            action: actionLabel
+                        })
+                    }).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-duty-dm-fail', {
+                        user: user.tag || fresh.userId,
+                        error: e.message
+                    })));
+                } catch (e) {
+                    client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
+                        context: `break warning DM for shift ${shift.id}`,
+                        error: e.message
+                    }));
+                }
+            });
+        }
+    }
+}
+
+async function restoreActiveDutyTimers(client) {
+    const Shift = client.models?.['staff-management-system']?.['StaffShift'];
+    const Profile = client.models?.['staff-management-system']?.['StaffProfile'];
+    if (!Shift || !Profile) return;
+
+    const activeShifts = await Shift.findAll({ where: { endTime: null } });
+    if (activeShifts.length === 0) return;
+
+    const profiles = await Profile.findAll({
+        where: { userId: activeShifts.map(s => s.userId) }
+    });
+    const profileMap = new Map(profiles.map(p => [p.userId, p]));
+
+    for (const shift of activeShifts) {
+        scheduleShiftTimers(client, shift);
+        const profile = profileMap.get(shift.userId);
+        if (profile?.onBreak && profile?.breakStartTime) {
+            scheduleBreakTimers(client, shift, profile.breakStartTime);
+        }
+    }
+}
+
+// ----- DM-safe buttons: EOS Detailed Report & Auto-End Check-In -----
+async function handleShiftCheckinButton(client, interaction, shiftIdRaw) {
+    const shiftId = parseInt(shiftIdRaw, 10);
+    if (!Number.isFinite(shiftId)) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-shift-not-found'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const shift = await Shift.findByPk(shiftId);
+    if (!shift || shift.endTime) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-shift-already-ended'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    if (interaction.user.id !== shift.userId) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-not-yours'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const config = getConfig(client, 'shifts') || {};
+    const autoEndHours = Number(config.autoEndShiftHours) || 0;
+    if (autoEndHours <= 0) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'info-auto-end-disabled'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const now = new Date();
+    await shift.update({ autoEndCheckSent: false });
+    shift.autoEndCheckSent = false;
+    scheduleShiftTimers(client, shift, now);
+
+    const newAutoEnd = new Date(now.getTime() + autoEndHours * 60 * 60 * 1000);
+    const embed = applyFooter(client, new EmbedBuilder()
+        .setTitle(localize('staff-management-system', 'duty-checkin-confirmed-title'))
+        .setColor('Green')
+        .setDescription(localize('staff-management-system', 'duty-checkin-confirmed-desc', {
+            type: shift.type || 'Staff',
+            at: dateToDiscordTimestamp(newAutoEnd, 'R')
+        }))
+    );
+    const disabledRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`duty-mgmt_checkin-done_${shift.id}`)
+            .setLabel(localize('staff-management-system', 'btn-still-on-duty'))
+            .setStyle(ButtonStyle.Success)
+            .setEmoji('✅')
+            .setDisabled(true)
+    );
+
+    if (typeof interaction.update === 'function') {
+        return interaction.update({ embeds: [embed.toJSON()], components: [disabledRow.toJSON()] });
+    }
+    return interaction.reply({ embeds: [embed.toJSON()], flags: MessageFlags.Ephemeral });
+}
+
+async function handleShiftEosReportButton(client, interaction, shiftIdRaw) {
+    const shiftId = parseInt(shiftIdRaw, 10);
+    if (!Number.isFinite(shiftId)) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-shift-not-found'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const shift = await Shift.findByPk(shiftId);
+    if (!shift || !shift.endTime) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-shift-not-found'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const isOwner = interaction.user.id === shift.userId;
+    if (!interaction.guild) {
+        if (!isOwner) {
+            return interaction.reply({
+                content: localize('staff-management-system', 'err-not-yours'),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+    } else if (!isOwner && !canUseDutyAdmin(client, interaction.member)) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-no-perm'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const startDate = new Date(shift.startTime);
+    const endDate = new Date(shift.endTime);
+    const wallSeconds = Math.max(0, Math.floor((endDate.getTime() - startDate.getTime()) / 1000));
+    const breaks = parseShiftBreaks(shift);
+    const totalBreakSec = parseInt(shift.totalBreakSeconds, 10) || computeTotalBreakSeconds(breaks);
+    const netSeconds = parseInt(shift.duration, 10) || 0;
+
+    const embed = applyFooter(client, new EmbedBuilder()
+        .setTitle(localize('staff-management-system', 'eos-detail-title', { id: shift.id }))
+        .setColor('Blue')
+        .addFields(
+            {
+                name: localize('staff-management-system', 'duty-shift-information'),
+                value:
+                    `**${localize('staff-management-system', 'label-shift-type')}:** ${shift.type || 'Staff'}\n` +
+                    `**${localize('staff-management-system', 'eos-end-reason')}:** ${formatEndReasonLabel(shift.endReason)}\n` +
+                    `**${localize('staff-management-system', 'general-start')}:** ${dateToDiscordTimestamp(startDate, 'F')}\n` +
+                    `**${localize('staff-management-system', 'general-end')}:** ${dateToDiscordTimestamp(endDate, 'F')}`
+            },
+            {
+                name: localize('staff-management-system', 'eos-durations'),
+                value:
+                    `**${localize('staff-management-system', 'eos-net-time')}:** ${formatDuration(netSeconds)}\n` +
+                    `**${localize('staff-management-system', 'eos-break-time')}:** ${formatDuration(totalBreakSec)}\n` +
+                    `**${localize('staff-management-system', 'eos-total-time')}:** ${formatDuration(wallSeconds)}`
+            }
+        )
+    );
+
+    if (breaks.length > 0) {
+        const breakLines = breaks.map((brk, idx) => {
+            const s = new Date(brk.start);
+            const e = brk.end ? new Date(brk.end) : null;
+            if (!e || Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) {
+                return `**#${idx + 1}:** ${dateToDiscordTimestamp(s, 'T')}`;
+            }
+            const dur = Math.max(0, Math.floor((e.getTime() - s.getTime()) / 1000));
+            return `**#${idx + 1}:** ${dateToDiscordTimestamp(s, 'T')} - ${dateToDiscordTimestamp(e, 'T')} (${formatDuration(dur)})`;
+        });
+        embed.addFields(chunkFieldLines(localize('staff-management-system', 'eos-breaks-hdr', { count: breaks.length }), breakLines));
+    } else {
+        embed.addFields({
+            name: localize('staff-management-system', 'eos-breaks-hdr', { count: shift.breakCount || 0 }),
+            value: localize('staff-management-system', 'info-none')
+        });
+    }
+
+    const config = getConfig(client, 'shifts') || {};
+    if (config.enableQuotas) {
+        const guild = interaction.guild || client.guilds?.cache?.get?.(client.guildID) || null;
+        const member = guild ? await guild.members.fetch(shift.userId).catch(() => null) : null;
+        const quota = member ? getQuotaForMember(member, config) : null;
+        if (quota) {
+            const timeframe = config.quotaTimeframe || 'Weekly';
+            const cutoff = new Date(endDate.getTime());
+            if (timeframe === 'Weekly') cutoff.setDate(cutoff.getDate() - 7);
+            else cutoff.setMonth(cutoff.getMonth() - 1);
+
+            const recentShifts = await Shift.findAll({
+                where: {
+                    userId: shift.userId,
+                    startTime: { [Op.gt]: cutoff },
+                    endTime: { [Op.not]: null, [Op.lte]: endDate },
+                    duration: { [Op.not]: null }
+                }
+            });
+            const afterSec = recentShifts.reduce((sum, s) => sum + (parseInt(s.duration, 10) || 0), 0);
+            const beforeSec = Math.max(0, afterSec - netSeconds);
+            const requiredSec = quota.hours * 3600;
+            const beforePct = requiredSec > 0 ? Math.min(100, Math.round((beforeSec / requiredSec) * 100)) : 0;
+            const afterPct = requiredSec > 0 ? Math.min(100, Math.round((afterSec / requiredSec) * 100)) : 0;
+            const met = afterSec >= requiredSec;
+
+            embed.addFields({
+                name: localize('staff-management-system', 'eos-quota-hdr', { timeframe }),
+                value: localize('staff-management-system', 'eos-quota-val', {
+                    before: formatDuration(beforeSec),
+                    after: formatDuration(afterSec),
+                    target: `${quota.hours}h`,
+                    beforePct,
+                    afterPct,
+                    status: met
+                        ? localize('staff-management-system', 'quota-met')
+                        : localize('staff-management-system', 'quota-fail')
+                })
+            });
+        }
+    }
+
+    return interaction.reply({
+        embeds: [embed.toJSON()],
+        flags: MessageFlags.Ephemeral
+    });
+}
+
+// ----- Admin Remove Time -----
+async function handleDutyAdminRemoveTimeButton(client, interaction) {
+    const permCheck = checkDutyAdminPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const targetUserId = interaction.customId.split('_')[2];
+    const config = getConfig(client, 'shifts');
+    const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0
+        ? config.dutyTypes
+        : ['Staff'];
+
+    const modal = new ModalBuilder()
+        .setCustomId(`duty-mgmt_admin-removetime-submit_${targetUserId}`)
+        .setTitle(localize('staff-management-system', 'mod-rem-t'));
+    modal.addComponents(
+        new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+                .setCustomId('minutes')
+                .setLabel(localize('staff-management-system', 'mod-rem-min'))
+                .setStyle(TextInputStyle.Short)
+                .setPlaceholder('e.g. 30')
+                .setRequired(true)
+        ),
+        new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+                .setCustomId('type')
+                .setLabel(localize('staff-management-system', 'mod-add-type'))
+                .setStyle(TextInputStyle.Short)
+                .setPlaceholder(localize('staff-management-system', 'ph-sel-type'))
+                .setValue(dutyTypes[0])
+                .setRequired(true)
+        )
+    );
+    return interaction.showModal(modal);
+}
+
+async function handleDutyAdminRemoveTimeSubmit(client, interaction) {
+    const permCheck = checkDutyAdminPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const targetUserId = interaction.customId.split('_')[2];
+    const minutesRaw = interaction.fields.getTextInputValue('minutes');
+    const shiftType = interaction.fields.getTextInputValue('type').trim();
+
+    const maxMinutes = 10080;
+    const minutes = parseInt(minutesRaw, 10);
+    if (isNaN(minutes) || minutes <= 0 || minutes > maxMinutes) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-inv-min'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const config = getConfig(client, 'shifts');
+    const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0
+        ? config.dutyTypes
+        : ['Staff'];
+    if (!dutyTypes.includes(shiftType)) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-inv-type', { types: dutyTypes.join(', ') }),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'DUTY_ADMIN_ADJUST',
+        targetId: targetUserId,
+        summary: `Removed ${minutes}m of ${shiftType} duty time from <@${targetUserId}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+    }
+
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const shifts = await Shift.findAll({
+        where: {
+            userId: targetUserId,
+            type: shiftType,
+            endTime: { [Op.not]: null },
+            duration: { [Op.not]: null }
+        },
+        order: [['endTime', 'DESC'], ['startTime', 'DESC']]
+    });
+
+    const totalAvailable = shifts.reduce((sum, s) => sum + Math.max(0, parseInt(s.duration, 10) || 0), 0);
+    const toRemoveSec = minutes * 60;
+
+    if (toRemoveSec > totalAvailable) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-rem-exceeds', {
+                requested: formatDuration(toRemoveSec),
+                current: formatDuration(totalAvailable),
+                type: shiftType
+            }),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    let remaining = toRemoveSec;
+    for (const shift of shifts) {
+        if (remaining <= 0) break;
+        const dur = Math.max(0, parseInt(shift.duration, 10) || 0);
+        if (dur <= remaining) {
+            remaining -= dur;
+            await shift.destroy();
+        } else {
+            const newDur = dur - remaining;
+            remaining = 0;
+            await shift.update({ duration: newDur });
+        }
+    }
+
+    scheduleLiveBoardUpdate(client, 'DUTY_LEADERBOARD');
+
+    client.logger.info(localize('staff-management-system', 'log-rem-time', {
+        admin: interaction.user.tag,
+        min: minutes,
+        type: shiftType,
+        target: targetUserId
+    }));
+
+    const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
+    if (!targetMember) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'duty-admin-target-left'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const payload = await buildDutyAdminPayload(client, targetMember, interaction.member);
+    return interaction.reply({
+        ...payload,
+        flags: MessageFlags.Ephemeral | (payload.flags || 0)
+    });
+}
+
+// ----- Live Leaderboard & Live Duty Panel -----
+async function upsertProtectedBoardMessage(client, boardType, channelId, msgOpts) {
+    const StatusListMessage = client.models?.['staff-management-system']?.['StatusListMessage'];
+    if (!StatusListMessage || !channelId) return;
+
+    const guild = client.guilds?.cache?.get?.(client.guildID);
+    const channel = guild
+        ? await guild.channels.fetch(channelId).catch(() => null)
+        : await client.channels?.fetch?.(channelId).catch(() => null);
+    if (!channel) return;
+
+    const [record] = await StatusListMessage.findOrCreate({
+        where: { type: boardType },
+        defaults: { type: boardType, channelId: channel.id }
+    });
+
+    if (record.channelId !== channel.id) {
+        if (record.messageId) unprotectMessage(client, record.channelId, record.messageId);
+        await record.update({ channelId: channel.id, messageId: null });
+    }
+
+    const existingMsg = record.messageId
+        ? await channel.messages.fetch(record.messageId).catch(() => null)
+        : null;
+    if (existingMsg) protectMessage(client, channel.id, existingMsg.id);
+    else if (record.messageId) unprotectMessage(client, channel.id, record.messageId);
+
+    msgOpts.allowedMentions = { parse: [] };
+
+    if (existingMsg) {
+        try {
+            await existingMsg.edit(msgOpts);
+            return;
+        } catch (err) {
+            if (err?.code !== 10008) throw err;
+            unprotectMessage(client, channel.id, existingMsg.id);
+        }
+    }
+    const sent = await channel.send(msgOpts);
+    await record.update({ messageId: sent.id, channelId: channel.id });
+    protectMessage(client, channel.id, sent.id);
+}
+
+async function updateLiveLeaderboard(client) {
+    if (isFeatureDisabled(client, 'liveLeaderboard') || isFeatureDisabled(client, 'db:StaffShift') || isFeatureDisabled(client, 'db:StatusListMessage')) return;
+    const config = getConfig(client, 'shifts') || {};
+    if (!config.enableShifts || !config.enableLeaderboard) return;
+    const channelId = getSafeChannelId(config.leaderboardChannel);
+    if (!channelId) return;
+
+    const Shift = client.models?.['staff-management-system']?.['StaffShift'];
+    if (!Shift) return;
+
+    const whereClause = {
+        endTime: { [Op.not]: null },
+        duration: { [Op.not]: null }
+    };
+    const lookbackDate = getLookbackDate(config);
+    if (lookbackDate) whereClause.startTime = { [Op.gt]: lookbackDate };
+
+    const results = await Shift.findAll({
+        attributes: [
+            'userId',
+            [fn('SUM', col('duration')), 'totalDuration'],
+            [fn('COUNT', col('id')), 'shiftCount']
+        ],
+        where: whereClause,
+        group: ['userId'],
+        order: [[literal('totalDuration'), 'DESC']],
+        limit: 15
+    });
+
+    const lookbackLabel = config.leaderboardLookback || 'Weekly';
+    const lines = results.map((entry, idx) => {
+        const totalSec = parseInt(entry.dataValues?.totalDuration ?? entry.totalDuration, 10) || 0;
+        return `${idx + 1}. **<@${entry.userId}>** • ${formatDuration(totalSec)}`;
+    });
+
+    const listText = lines.length > 0
+        ? lines.join('\n')
+        : localize('staff-management-system', 'live-lb-empty');
+
+    const embed = applyFooter(client, new EmbedBuilder()
+        .setTitle(localize('staff-management-system', 'live-lb-title'))
+        .setColor('Gold')
+        .setDescription(localize('staff-management-system', 'live-lb-desc', {
+            lookback: lookbackLabel,
+            lines: listText,
+            updated: dateToDiscordTimestamp(new Date(), 'R')
+        }))
+    );
+
+    await upsertProtectedBoardMessage(client, 'DUTY_LEADERBOARD', channelId, {
+        embeds: [embed.toJSON()],
+        components: []
+    });
+}
+
+function buildDutyPanelButtons(config) {
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId('duty-mgmt_panel-on')
+            .setLabel(localize('staff-management-system', 'btn-duty-on'))
+            .setStyle(ButtonStyle.Success)
+    );
+    if (config.enableBreaks !== false) {
+        row.addComponents(
+            new ButtonBuilder()
+                .setCustomId('duty-mgmt_panel-break')
+                .setLabel(localize('staff-management-system', 'btn-panel-brk'))
+                .setStyle(ButtonStyle.Secondary)
+        );
+    }
+    row.addComponents(
+        new ButtonBuilder()
+            .setCustomId('duty-mgmt_panel-off')
+            .setLabel(localize('staff-management-system', 'btn-duty-off'))
+            .setStyle(ButtonStyle.Danger),
+        new ButtonBuilder()
+            .setCustomId('duty-mgmt_panel-my')
+            .setLabel(localize('staff-management-system', 'btn-panel-my'))
+            .setStyle(ButtonStyle.Primary)
+    );
+    return [row.toJSON()];
+}
+
+function getNextFiveMinTimestamp(nowMs = Date.now()) {
+    const interval = 5 * 60 * 1000;
+    const next = Math.ceil((nowMs + 1000) / interval) * interval;
+    return dateToDiscordTimestamp(new Date(next), 'R');
+}
+
+async function updateLiveDutyPanel(client) {
+    if (isFeatureDisabled(client, 'dutyPanel') || isFeatureDisabled(client, 'db:StaffShift') || isFeatureDisabled(client, 'db:StatusListMessage')) return;
+    const config = getConfig(client, 'shifts') || {};
+    if (!config.enableShifts) return;
+    const channelId = getSafeChannelId(config.dutyPanelChannel);
+    if (!channelId) return;
+
+    const Shift = client.models?.['staff-management-system']?.['StaffShift'];
+    const Profile = client.models?.['staff-management-system']?.['StaffProfile'];
+    if (!Shift || !Profile) return;
+
+    const activeShifts = await Shift.findAll({
+        where: { endTime: null },
+        order: [['startTime', 'ASC']]
+    });
+    const profiles = activeShifts.length > 0
+        ? await Profile.findAll({ where: { userId: activeShifts.map(s => s.userId) } })
+        : [];
+    const profileMap = new Map(profiles.map(p => [p.userId, p]));
+
+    let totalOnBreak = 0;
+    const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0 ? config.dutyTypes : ['Staff'];
+    const grouped = {};
+    for (const shift of activeShifts) {
+        const type = shift.type || dutyTypes[0];
+        if (!grouped[type]) grouped[type] = [];
+        grouped[type].push(shift);
+        if (profileMap.get(shift.userId)?.onBreak) totalOnBreak++;
+    }
+
+    const sections = [];
+    for (const type of [...dutyTypes, ...Object.keys(grouped).filter(t => !dutyTypes.includes(t))]) {
+        const shifts = grouped[type] || [];
+        if (shifts.length === 0) {
+            if (dutyTypes.includes(type)) {
+                sections.push(`**${type} (0)**\n${localize('staff-management-system', 'info-none')}`);
+            }
+            continue;
+        }
+        const lines = shifts.map(s => {
+            const prof = profileMap.get(s.userId);
+            const elapsed = computeNetWorkedSeconds(s, prof);
+            const brk = prof?.onBreak ? ` (${localize('staff-management-system', 'stat-brk')})` : '';
+            return `• <@${s.userId}> - ${formatDuration(elapsed)}${brk}`;
+        });
+        sections.push(`**${type} (${shifts.length})**\n${lines.join('\n')}`);
+    }
+
+    let activeList = sections.join('\n\n') || localize('staff-management-system', 'info-no-act-sh');
+    if (activeList.length > 3200) activeList = `${activeList.slice(0, 3190)}\n...`;
+
+    const template = config.dutyPanelMessage;
+    if (template && template.embeds && !template._schema) template._schema = 'v3';
+    const msgOpts = (await embedTypeV2(template, {
+        '%active-list%': activeList,
+        '%total-on-duty%': String(activeShifts.length),
+        '%total-on-break%': String(totalOnBreak),
+        '%next-update%': getNextFiveMinTimestamp()
+    })) || { embeds: [] };
+
+    if (msgOpts.content?.trim() === '') delete msgOpts.content;
+    msgOpts.components = buildDutyPanelButtons(config);
+
+    await upsertProtectedBoardMessage(client, 'DUTY_PANEL', channelId, msgOpts);
+}
+
+const DUTY_PANEL_CRON_JOB = 'staff-mgmt-duty-panel-cron';
+
+async function initDutyLiveBoards(client) {
+    try {
+        await updateLiveLeaderboard(client);
+    } catch (e) {
+        client.logger?.error?.(`[Staff Management] Failed to update live leaderboard: ${e.message}`);
+    }
+    try {
+        await updateLiveDutyPanel(client);
+    } catch (e) {
+        client.logger?.error?.(`[Staff Management] Failed to update live duty panel: ${e.message}`);
+    }
+
+    const existing = schedule.scheduledJobs[DUTY_PANEL_CRON_JOB];
+    if (existing) existing.cancel();
+
+    schedule.scheduleJob(DUTY_PANEL_CRON_JOB, '*/5 * * * *', async () => {
+        if (!client.botReadyAt) return;
+        try {
+            await updateLiveDutyPanel(client);
+        } catch (e) {
+            client.logger?.error?.(`[Staff Management] Scheduled live duty panel refresh failed: ${e.message}`);
+        }
+    });
+}
+
+// ----- Public Live Duty Panel Button Handlers (all ephemeral) -----
+async function startShiftForUser(client, interaction, shiftType) {
+    const userId = interaction.user.id;
+    const config = getConfig(client, 'shifts') || {};
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+    const Shift = client.models['staff-management-system']['StaffShift'];
+
+    const profile = await Profile.findByPk(userId);
+    if (profile?.onDuty) {
+        return { error: localize('staff-management-system', 'err-alr-on') };
+    }
+
+    const startTime = new Date();
+    const createdShift = await Shift.create({
+        userId,
+        startTime,
+        type: shiftType,
+        breaks: '[]',
+        totalBreakSeconds: 0,
+        autoEndCheckSent: false
+    });
+    await Profile.upsert({
+        userId,
+        onDuty: true,
+        onBreak: false,
+        breakStartTime: null,
+        lastClockIn: startTime
+    });
+
+    if (config.onDutyRole && interaction.guild) {
+        const member = await interaction.guild.members.fetch(userId).catch(() => null);
+        if (member) await member.roles.add(config.onDutyRole).catch(e => logRoleError(client, 'add', userId, e));
+    }
+
+    if (createdShift?.id) {
+        scheduleShiftTimers(client, { ...createdShift, id: createdShift.id, userId, startTime, type: shiftType, autoEndCheckSent: false });
+    }
+
+    await logShiftChange(client, 'start', {
+        userId,
+        targetUser: interaction.user,
+        shiftType,
+        startTime
+    });
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+
+    return { payload: await buildDutyManagePayload(client, userId, shiftType) };
+}
+
+async function handlePanelOnDutyButton(client, interaction) {
+    const config = getConfig(client, 'shifts') || {};
+    if (!config.enableShifts) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-sh-dis'), flags: MessageFlags.Ephemeral });
+    }
+
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+    const profile = await Profile.findByPk(interaction.user.id);
+    if (profile?.onDuty) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-alr-on'), flags: MessageFlags.Ephemeral });
+    }
+
+    const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0 ? config.dutyTypes : ['Staff'];
+    if (dutyTypes.length === 1) {
+        const res = await startShiftForUser(client, interaction, dutyTypes[0]);
+        if (res.error) return interaction.reply({ content: res.error, flags: MessageFlags.Ephemeral });
+        return interaction.reply({ ...res.payload, flags: MessageFlags.Ephemeral });
+    }
+
+    const select = new StringSelectMenuBuilder()
+        .setCustomId('duty-mgmt_panel-starttype')
+        .setPlaceholder(localize('staff-management-system', 'ph-sel-type'));
+    dutyTypes.forEach(t => select.addOptions({ label: t, value: t }));
+
+    return interaction.reply({
+        content: localize('staff-management-system', 'msg-sel-type'),
+        components: [new ActionRowBuilder().addComponents(select).toJSON()],
+        flags: MessageFlags.Ephemeral
+    });
+}
+
+async function handlePanelStartTypeSelect(client, interaction) {
+    const shiftType = interaction.values?.[0] || 'Staff';
+    const config = getConfig(client, 'shifts') || {};
+    const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0 ? config.dutyTypes : ['Staff'];
+    if (!dutyTypes.includes(shiftType)) {
+        return interaction.editReply({ content: localize('staff-management-system', 'err-inv-type', { types: dutyTypes.join(', ') }), components: [] });
+    }
+
+    const res = await startShiftForUser(client, interaction, shiftType);
+    if (res.error) return interaction.editReply({ content: res.error, components: [] });
+    return interaction.editReply({ content: '', ...res.payload });
+}
+
+async function handlePanelBreakButton(client, interaction) {
+    const userId = interaction.user.id;
+    const config = getConfig(client, 'shifts') || {};
+    if (config.enableBreaks === false) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-breaks-dis'), flags: MessageFlags.Ephemeral });
+    }
+
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const profile = await Profile.findByPk(userId);
+    if (!profile?.onDuty) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-not-on'), flags: MessageFlags.Ephemeral });
+    }
+
+    const activeShift = await Shift.findOne({ where: { userId, endTime: null } });
+    const shiftType = activeShift?.type || 'Staff';
+    const now = new Date();
+    const nowOnBreak = !profile.onBreak;
+
+    if (nowOnBreak && activeShift) {
+        if (config.maxBreakCount > 0 && (activeShift.breakCount || 0) >= config.maxBreakCount) {
+            return interaction.reply({
+                content: localize('staff-management-system', 'err-brk-max-count', { max: config.maxBreakCount }),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        const totalBreakSec = parseInt(activeShift.totalBreakSeconds, 10) || 0;
+        if (config.maxTotalBreakDuration > 0 && totalBreakSec >= config.maxTotalBreakDuration * 60) {
+            return interaction.reply({
+                content: localize('staff-management-system', 'err-brk-max-total', { max: config.maxTotalBreakDuration }),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        const workedSec = computeNetWorkedSeconds(activeShift, profile, now);
+        if (config.minDutyTimeBeforeBreak > 0 && workedSec < config.minDutyTimeBeforeBreak * 60) {
+            const waitMs = config.minDutyTimeBeforeBreak * 60 * 1000 - workedSec * 1000;
+            return interaction.reply({
+                content: localize('staff-management-system', 'err-brk-min-duty', {
+                    min: config.minDutyTimeBeforeBreak,
+                    at: dateToDiscordTimestamp(new Date(now.getTime() + waitMs), 'R')
+                }),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        const lastEndMs = getLastBreakEndMs(activeShift);
+        if (config.breakCooldown > 0 && lastEndMs && (now.getTime() - lastEndMs) < config.breakCooldown * 60 * 1000) {
+            const allowedAt = new Date(lastEndMs + config.breakCooldown * 60 * 1000);
+            return interaction.reply({
+                content: localize('staff-management-system', 'err-brk-cooldown', {
+                    at: dateToDiscordTimestamp(allowedAt, 'R')
+                }),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+    }
+
+    if (nowOnBreak && activeShift) {
+        const breakCount = (activeShift.breakCount || 0) + 1;
+        await activeShift.update({ breakCount });
+        activeShift.breakCount = breakCount;
+    }
+    if (!nowOnBreak && profile.breakStartTime && activeShift) {
+        await applyBreakElapsedToShift(activeShift, profile.breakStartTime, now);
+        cancelBreakTimers(activeShift.id);
+    }
+
+    const elapsedSeconds = activeShift ? computeNetWorkedSeconds(activeShift, profile, now) : 0;
+    const breakStartTime = nowOnBreak ? now : null;
+    await Profile.update({ onBreak: nowOnBreak, breakStartTime }, { where: { userId } });
+
+    if (activeShift && nowOnBreak) {
+        scheduleBreakTimers(client, activeShift, breakStartTime);
+    }
+    if (activeShift) {
+        await logShiftChange(client, nowOnBreak ? 'break' : 'resume', {
+            userId,
+            targetUser: interaction.user,
+            shiftType,
+            startTime: activeShift.startTime,
+            breakCount: activeShift.breakCount || 0,
+            elapsedSeconds
+        });
+    }
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+
+    const payload = await buildDutyManagePayload(client, userId, shiftType);
+    return interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
+}
+
+async function handlePanelOffDutyButton(client, interaction) {
+    const userId = interaction.user.id;
+    const config = getConfig(client, 'shifts') || {};
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+    const Shift = client.models['staff-management-system']['StaffShift'];
+
+    const profile = await Profile.findByPk(userId);
+    if (!profile?.onDuty) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-not-on'), flags: MessageFlags.Ephemeral });
+    }
+
+    const activeShifts = await Shift.findAll({ where: { userId, endTime: null } });
+    const shiftType = activeShifts.length > 0 ? activeShifts[0].type : 'Staff';
+    let discardedForMinimum = false;
+    let endedShiftForDisplay = null;
+
+    for (const activeShift of activeShifts) {
+        const res = await finalizeActiveShift(client, activeShift, profile, {
+            endReason: 'MANUAL',
+            enforceMinDuration: true,
+            guild: interaction.guild,
+            targetUser: interaction.user
+        });
+        if (res.discarded) discardedForMinimum = true;
+        else if (res.shift) endedShiftForDisplay = res.shift;
+    }
+    if (activeShifts.length === 0) {
+        await Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { userId } });
+    }
+
+    const payload = await buildDutyManagePayload(client, userId, shiftType, endedShiftForDisplay);
+    await interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
+
+    if (discardedForMinimum) {
+        await interaction.followUp({
+            content: localize('staff-management-system', 'err-shift-too-short', { min: config.minShiftDuration }),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+}
+
+async function handlePanelMyButton(client, interaction) {
+    const config = getConfig(client, 'shifts') || {};
+    const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0 ? config.dutyTypes : ['Staff'];
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+    const Shift = client.models['staff-management-system']['StaffShift'];
+
+    const profile = await Profile.findByPk(interaction.user.id);
+    let shiftType = dutyTypes[0];
+    if (profile?.onDuty) {
+        const active = await Shift.findOne({ where: { userId: interaction.user.id, endTime: null } });
+        if (active?.type) shiftType = active.type;
+    }
+
+    const payload = await buildDutyManagePayload(client, interaction.user.id, shiftType);
+    return interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
+}
+
+// ----- /duty server-panel -----
+async function getDutyMeta(client, key) {
+    const DutyMeta = client.models?.['staff-management-system']?.['DutyMeta'];
+    if (!DutyMeta) return null;
+    const row = await DutyMeta.findByPk(key);
+    return row ? row.value : null;
+}
+
+async function setDutyMeta(client, key, value) {
+    const DutyMeta = client.models?.['staff-management-system']?.['DutyMeta'];
+    if (!DutyMeta) return;
+    await DutyMeta.upsert({ key, value: value === null ? null : String(value) });
+}
+
+async function getActiveWipeCooldown(client) {
+    const raw = await getDutyMeta(client, 'lastServerWipeAt');
+    if (!raw) return null;
+    const lastMs = parseInt(raw, 10);
+    if (!Number.isFinite(lastMs)) return null;
+    const readyAtMs = lastMs + WIPE_COOLDOWN_MS;
+    if (readyAtMs <= Date.now()) return null;
+    return new Date(readyAtMs);
+}
+
+async function getStoredBackupMeta(client) {
+    const raw = await getDutyMeta(client, 'lastBackup');
+    if (!raw) return null;
+    try {
+        const parsed = JSON.parse(raw);
+        if (!parsed?.expiresAt || parsed.expiresAt <= Date.now()) return null;
+        if (!Array.isArray(parsed.entries)) return null;
+        return parsed;
+    } catch {
+        return null;
+    }
+}
+
+async function buildServerPanelPayload(client, notice = null) {
+    const config = getConfig(client, 'shifts') || {};
+    if (!config.enableShifts) {
+        return buildV2NoticePayload('RED', null, localize('staff-management-system', 'err-sh-dis'));
+    }
+
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+
+    const [activeShifts, completedShifts, cooldownReadyAt, backup] = await Promise.all([
+        Shift.findAll({ where: { endTime: null } }),
+        Shift.findAll({ where: { endTime: { [Op.not]: null }, duration: { [Op.not]: null } } }),
+        getActiveWipeCooldown(client),
+        getStoredBackupMeta(client)
+    ]);
+
+    const onBreakCount = activeShifts.length > 0
+        ? await Profile.count({ where: { userId: activeShifts.map(s => s.userId), onBreak: true } }).catch(() => 0)
+        : 0;
+    const totalSeconds = completedShifts.reduce((sum, s) => sum + (parseInt(s.duration, 10) || 0), 0);
+
+    const cooldownText = cooldownReadyAt
+        ? localize('staff-management-system', 'srv-wipe-cd-active', { at: dateToDiscordTimestamp(cooldownReadyAt, 'R') })
+        : localize('staff-management-system', 'srv-wipe-cd-ready');
+
+    const backupText = backup
+        ? localize('staff-management-system', 'srv-backup-avail', {
+            count: backup.entries.length,
+            created: dateToDiscordTimestamp(new Date(backup.createdAt), 'f'),
+            expires: dateToDiscordTimestamp(new Date(backup.expiresAt), 'R')
+        })
+        : localize('staff-management-system', 'srv-backup-none');
+
+    const container = new ContainerBuilder()
+        .setAccentColor(parseEmbedColor('DARK_NAVY'))
+        .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent(
+                `# ${localize('staff-management-system', 'srv-panel-title')}\n` +
+                localize('staff-management-system', 'srv-panel-desc')
+            )
+        );
+
+    if (notice) {
+        container.addSeparatorComponents(new SeparatorBuilder().setDivider(false).setSpacing(SeparatorSpacingSize.Small));
+        container.addTextDisplayComponents(new TextDisplayBuilder().setContent(notice));
+    }
+
+    container.addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small));
+    container.addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(
+            `**${localize('staff-management-system', 'srv-active-lbl')}:** ${activeShifts.length} (${onBreakCount} ${localize('staff-management-system', 'stat-brk')})\n` +
+            `**${localize('staff-management-system', 'srv-recorded-lbl')}:** ${completedShifts.length} (${formatDuration(totalSeconds)})\n` +
+            `**${localize('staff-management-system', 'srv-wipe-cd-lbl')}:** ${cooldownText}\n` +
+            `**${localize('staff-management-system', 'srv-backup-lbl')}:** ${backupText}`
+        )
+    );
+
+    const options = [
+        {
+            label: localize('staff-management-system', 'btn-srv-forceoff'),
+            description: localize('staff-management-system', 'srv-opt-forceoff-desc'),
+            value: 'forceoff',
+            emoji: '🔴'
+        },
+        {
+            label: localize('staff-management-system', 'btn-srv-transfer'),
+            description: localize('staff-management-system', 'srv-opt-transfer-desc'),
+            value: 'transfer',
+            emoji: '🔁'
+        },
+        {
+            label: localize('staff-management-system', 'btn-srv-voidall'),
+            description: localize('staff-management-system', 'srv-opt-voidall-desc'),
+            value: 'voidall',
+            emoji: '🗑️'
+        }
+    ];
+    if (!cooldownReadyAt) {
+        options.push({
+            label: localize('staff-management-system', 'btn-srv-wipe'),
+            description: localize('staff-management-system', 'srv-opt-wipe-desc'),
+            value: 'wipe',
+            emoji: '⚠️'
+        });
+    }
+    if (backup) {
+        options.push({
+            label: localize('staff-management-system', 'btn-srv-recover'),
+            description: localize('staff-management-system', 'srv-opt-recover-desc'),
+            value: 'recover',
+            emoji: '♻️'
+        });
+    }
+
+    const selectRow = new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+            .setCustomId('duty-mgmt_srv-select')
+            .setPlaceholder(localize('staff-management-system', 'srv-select-ph'))
+            .addOptions(options)
+    );
+
+    container.addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small));
+    container.addActionRowComponents(selectRow);
+
+    return {
+        components: [container.toJSON()],
+        flags: MessageFlags.IsComponentsV2
+    };
+}
+
+async function handleServerSelect(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const selected = interaction.values?.[0];
+    if (selected === 'voidall') return handleServerVoidAllModal(client, interaction);
+    if (selected === 'wipe') return handleServerWipeModal(client, interaction);
+
+    if (selected === 'forceoff') {
+        await interaction.deferUpdate();
+        return handleServerForceOffConfirm(client, interaction);
+    }
+    if (selected === 'transfer') {
+        await interaction.deferUpdate();
+        return handleServerTransferStart(client, interaction);
+    }
+    if (selected === 'recover') {
+        await interaction.deferUpdate();
+        return handleServerRecoverConfirm(client, interaction);
+    }
+}
+
+function buildQuickConfirmRow(confirmId) {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(confirmId)
+            .setLabel(localize('staff-management-system', 'btn-srv-confirm'))
+            .setStyle(ButtonStyle.Danger),
+        new ButtonBuilder()
+            .setCustomId('duty-mgmt_srv-cancel')
+            .setLabel(localize('staff-management-system', 'btn-cancel'))
+            .setStyle(ButtonStyle.Secondary)
+    );
+}
+
+async function handleServerCancel(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const payload = await buildServerPanelPayload(client);
+    return interaction.editReply(payload);
+}
+
+async function handleServerForceOffConfirm(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    return interaction.editReply(buildV2NoticePayload(
+        'ORANGE',
+        localize('staff-management-system', 'srv-forceoff-conf-title'),
+        localize('staff-management-system', 'srv-forceoff-conf-desc'),
+        [buildQuickConfirmRow('duty-mgmt_srv-forceoff-confirm')]
+    ));
+}
+
+async function handleServerForceOffExecute(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'DUTY_SERVER_ACTION',
+        summary: 'Forced all staff off duty'
+    });
+    if (!arCheck.allowed) {
+        return interaction.editReply(buildV2NoticePayload('RED', null, arCheck.message));
+    }
+
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+    const activeShifts = await Shift.findAll({ where: { endTime: null } });
+
+    const profiles = activeShifts.length > 0
+        ? await Profile.findAll({ where: { userId: activeShifts.map(s => s.userId) } })
+        : [];
+    const profileMap = new Map(profiles.map(p => [p.userId, p]));
+
+    for (const shift of activeShifts) {
+        await finalizeActiveShift(client, shift, profileMap.get(shift.userId), {
+            endReason: 'FORCE_END',
+            enforceMinDuration: false,
+            guild: interaction.guild,
+            executorId: interaction.user.id
+        });
+    }
+
+    await Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { onDuty: true } });
+
+    client.logger?.info?.(localize('staff-management-system', 'log-srv-forceoff', {
+        admin: interaction.user.tag || interaction.user.id,
+        count: activeShifts.length
+    }));
+
+    const payload = await buildServerPanelPayload(
+        client,
+        localize('staff-management-system', 'succ-srv-forceoff', { count: activeShifts.length })
+    );
+    return interaction.editReply(payload);
+}
+
+async function handleServerTransferStart(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const config = getConfig(client, 'shifts') || {};
+    const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0 ? config.dutyTypes : ['Staff'];
+
+    const select = new StringSelectMenuBuilder()
+        .setCustomId('duty-mgmt_srv-transfer-select')
+        .setPlaceholder(localize('staff-management-system', 'ph-sel-type'));
+    dutyTypes.forEach((t, idx) => select.addOptions({ label: t, value: String(idx) }));
+
+    const cancelRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId('duty-mgmt_srv-cancel')
+            .setLabel(localize('staff-management-system', 'btn-cancel'))
+            .setStyle(ButtonStyle.Secondary)
+    );
+
+    return interaction.editReply(buildV2NoticePayload(
+        'BLUE',
+        localize('staff-management-system', 'srv-transfer-title'),
+        localize('staff-management-system', 'srv-transfer-desc'),
+        [new ActionRowBuilder().addComponents(select), cancelRow]
+    ));
+}
+
+async function handleServerTransferSelect(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const config = getConfig(client, 'shifts') || {};
+    const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0 ? config.dutyTypes : ['Staff'];
+    const idx = parseInt(interaction.values?.[0], 10);
+    const targetType = dutyTypes[idx];
+    if (!targetType) {
+        const payload = await buildServerPanelPayload(
+            client,
+            localize('staff-management-system', 'err-inv-type', { types: dutyTypes.join(', ') })
+        );
+        return interaction.editReply(payload);
+    }
+
+    return interaction.editReply(buildV2NoticePayload(
+        'ORANGE',
+        localize('staff-management-system', 'srv-transfer-conf-title'),
+        localize('staff-management-system', 'srv-transfer-conf-desc', { type: targetType }),
+        [buildQuickConfirmRow(`duty-mgmt_srv-transfer-confirm_${idx}`)]
+    ));
+}
+
+async function handleServerTransferExecute(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const config = getConfig(client, 'shifts') || {};
+    const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0 ? config.dutyTypes : ['Staff'];
+    const idx = parseInt(interaction.customId.split('_')[2], 10);
+    const targetType = dutyTypes[idx];
+    if (!targetType) {
+        const payload = await buildServerPanelPayload(
+            client,
+            localize('staff-management-system', 'err-inv-type', { types: dutyTypes.join(', ') })
+        );
+        return interaction.editReply(payload);
+    }
+
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'DUTY_SERVER_ACTION',
+        summary: `Transferred all active shifts to ${targetType}`
+    });
+    if (!arCheck.allowed) {
+        return interaction.editReply(buildV2NoticePayload('RED', null, arCheck.message));
+    }
+
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const activeShifts = await Shift.findAll({
+        where: { endTime: null },
+        order: [['startTime', 'DESC']]
+    });
+
+    const byUser = new Map();
+    for (const shift of activeShifts) {
+        if (!byUser.has(shift.userId)) byUser.set(shift.userId, []);
+        byUser.get(shift.userId).push(shift);
+    }
+
+    let transferredCount = 0;
+    for (const shifts of byUser.values()) {
+        const alreadyOnTarget = shifts.find(s => s.type === targetType);
+        if (alreadyOnTarget) {
+            for (const other of shifts) {
+                if (other.id !== alreadyOnTarget.id) {
+                    if (other.id) cancelShiftTimers(other.id);
+                    await other.destroy();
+                }
+            }
+            continue;
+        }
+        const [primary, ...extras] = shifts;
+        await primary.update({ type: targetType });
+        for (const extra of extras) {
+            if (extra.id) cancelShiftTimers(extra.id);
+            await extra.destroy();
+        }
+        transferredCount++;
+    }
+
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+
+    client.logger?.info?.(localize('staff-management-system', 'log-srv-transfer', {
+        admin: interaction.user.tag || interaction.user.id,
+        count: transferredCount,
+        type: targetType
+    }));
+
+    const payload = await buildServerPanelPayload(
+        client,
+        localize('staff-management-system', 'succ-srv-transfer', { count: transferredCount, type: targetType })
+    );
+    return interaction.editReply(payload);
+}
+
+function buildPhraseModal(customId, titleKey) {
+    let confirmPhrase = localize('staff-management-system', 'del-conf-phrase');
+    if (confirmPhrase.length > 100) confirmPhrase = localize('staff-management-system', 'fallback-conf-phrase');
+    let label = localize('staff-management-system', 'mod-del-lbl');
+    if (label.length > 45) label = localize('staff-management-system', 'fallback-del-lbl');
+
+    const modal = new ModalBuilder()
+        .setCustomId(customId)
+        .setTitle(localize('staff-management-system', titleKey));
+    modal.addComponents(
+        new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+                .setCustomId('confirm')
+                .setLabel(label)
+                .setStyle(TextInputStyle.Paragraph)
+                .setPlaceholder(confirmPhrase)
+                .setRequired(true)
+        )
+    );
+    return modal;
+}
+
+function isValidConfirmPhrase(input) {
+    let confirmPhrase = localize('staff-management-system', 'del-conf-phrase');
+    if (confirmPhrase.length > 100) confirmPhrase = localize('staff-management-system', 'fallback-conf-phrase');
+    return String(input || '').trim() === confirmPhrase;
+}
+
+async function handleServerVoidAllModal(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    return interaction.showModal(buildPhraseModal('duty-mgmt_srv-voidall-submit', 'mod-srv-voidall-title'));
+}
+
+async function handleServerVoidAllSubmit(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    if (!isValidConfirmPhrase(interaction.fields.getTextInputValue('confirm'))) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-conf-fail'), flags: MessageFlags.Ephemeral });
+    }
+
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'DUTY_SERVER_ACTION',
+        summary: 'Voided all active shifts server-wide'
+    });
+    if (!arCheck.allowed) {
+        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+    }
+
+    const config = getConfig(client, 'shifts') || {};
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+
+    const activeShifts = await Shift.findAll({ where: { endTime: null } });
+    const affectedUserIds = [...new Set(activeShifts.map(s => s.userId))];
+
+    for (const s of activeShifts) {
+        if (s.id) cancelShiftTimers(s.id);
+    }
+    await Shift.destroy({ where: { endTime: null } });
+    await Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { onDuty: true } });
+
+    if (config.onDutyRole && interaction.guild) {
+        for (const uid of affectedUserIds) {
+            const member = await interaction.guild.members.fetch(uid).catch(() => null);
+            if (member) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', uid, e));
+        }
+    }
+
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+
+    client.logger?.info?.(localize('staff-management-system', 'log-srv-voidall', {
+        admin: interaction.user.tag || interaction.user.id,
+        count: activeShifts.length
+    }));
+
+    return interaction.reply({
+        content: localize('staff-management-system', 'succ-srv-voidall', { count: activeShifts.length }),
+        flags: MessageFlags.Ephemeral
+    });
+}
+
+async function handleServerWipeModal(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const cooldownReadyAt = await getActiveWipeCooldown(client);
+    if (cooldownReadyAt) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-srv-wipe-cd', { at: dateToDiscordTimestamp(cooldownReadyAt, 'R') }),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    return interaction.showModal(buildPhraseModal('duty-mgmt_srv-wipe-submit', 'mod-srv-wipe-title'));
+}
+
+async function buildDutyBackupData(client, guild) {
+    const generalConfig = getConfig(client, 'configuration') || {};
+    const Shift = client.models['staff-management-system']['StaffShift'];
+
+    const staffRoleIds = new Set([
+        ...(generalConfig.staffRoles || []),
+        ...(generalConfig.supervisorRoles || []),
+        ...(generalConfig.managementRoles || [])
+    ]);
+
+    let membersCollection = guild?.members?.cache || new Map();
+    if (guild?.members?.fetch) {
+        const fetched = await guild.members.fetch().catch(() => null);
+        if (fetched) membersCollection = fetched;
+    }
+
+    const allShifts = await Shift.findAll();
+    const userTotals = new Map();
+    const userByType = new Map();
+
+    for (const shift of allShifts) {
+        const uid = shift.userId;
+        if (!userTotals.has(uid)) {
+            userTotals.set(uid, 0);
+            userByType.set(uid, {});
+        }
+        if (shift.endTime && shift.duration !== null && shift.duration !== undefined) {
+            const sec = Math.max(0, parseInt(shift.duration, 10) || 0);
+            userTotals.set(uid, userTotals.get(uid) + sec);
+            const t = shift.type || 'Staff';
+            const typeMap = userByType.get(uid);
+            typeMap[t] = (typeMap[t] || 0) + sec;
+        }
+    }
+
+    const memberMap = new Map();
+    const iterableMembers = typeof membersCollection.values === 'function'
+        ? Array.from(membersCollection.values())
+        : Object.values(membersCollection);
+
+    for (const member of iterableMembers) {
+        if (!member?.user || member.user.bot) continue;
+        memberMap.set(member.user.id, member);
+        const hasStaffRole = member.roles?.cache?.some?.(r => staffRoleIds.has(r.id));
+        if (hasStaffRole && !userTotals.has(member.user.id)) {
+            userTotals.set(member.user.id, 0);
+            userByType.set(member.user.id, {});
+        }
+    }
+
+    const entries = [];
+    for (const [userId, totalSeconds] of userTotals.entries()) {
+        const member = memberMap.get(userId);
+        const tag = member?.user?.tag || member?.user?.username || `Unknown (${userId})`;
+        entries.push({
+            userId,
+            tag,
+            totalSeconds,
+            byType: userByType.get(userId) || {}
+        });
+    }
+    entries.sort((a, b) => b.totalSeconds - a.totalSeconds || a.tag.localeCompare(b.tag));
+
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const lines = [
+        `Duty Time Backup - ${guild?.name || client.guildID || 'Server'} (${new Date().toISOString()})`,
+        `Total staff entries: ${entries.length}`,
+        '------------------------------------------------------------'
+    ];
+    for (const entry of entries) {
+        const breakdown = Object.entries(entry.byType)
+            .filter(([, sec]) => sec > 0)
+            .map(([t, sec]) => `${t}: ${formatDuration(sec)}`)
+            .join(', ');
+        lines.push(`${entry.tag} (${entry.userId}) - ${formatDuration(entry.totalSeconds)}${breakdown ? ` [${breakdown}]` : ''}`);
+    }
+
+    return {
+        entries,
+        fileName: `duty-backup-${dateStr}.txt`,
+        buffer: Buffer.from(lines.join('\n'), 'utf-8'),
+        iterableMembers
+    };
+}
+
+async function handleServerWipeSubmit(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    if (!isValidConfirmPhrase(interaction.fields.getTextInputValue('confirm'))) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-conf-fail'), flags: MessageFlags.Ephemeral });
+    }
+
+    const cooldownReadyAt = await getActiveWipeCooldown(client);
+    if (cooldownReadyAt) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-srv-wipe-cd', { at: dateToDiscordTimestamp(cooldownReadyAt, 'R') }),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'DUTY_SERVER_ACTION',
+        summary: 'Wiped all server duty time'
+    });
+    if (!arCheck.allowed) {
+        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+    }
+
+    await interaction.reply({
+        content: localize('staff-management-system', 'srv-wipe-making-backup'),
+        flags: MessageFlags.Ephemeral
+    });
+
+    const config = getConfig(client, 'shifts') || {};
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const Profile = client.models['staff-management-system']['StaffProfile'];
+    const guild = interaction.guild;
+
+    const { entries, fileName, buffer, iterableMembers } = await buildDutyBackupData(client, guild);
+
+    const nowMs = Date.now();
+    await setDutyMeta(client, 'lastBackup', JSON.stringify({
+        createdAt: nowMs,
+        expiresAt: nowMs + BACKUP_TTL_MS,
+        wipedBy: interaction.user.id,
+        entries
+    }));
+    await setDutyMeta(client, 'lastServerWipeAt', nowMs);
+
+    const admins = iterableMembers.filter(m =>
+        m?.user && !m.user.bot && m.permissions?.has?.('Administrator')
+    );
+
+    let dmCount = 0;
+    for (const adminMember of admins) {
+        try {
+            const adminAttachment = new AttachmentBuilder(buffer, { name: fileName });
+            await adminMember.user.send({
+                content: localize('staff-management-system', 'dm-srv-wipe-admin', {
+                    executor: `<@${interaction.user.id}>`,
+                    guild: guild?.name || 'Server',
+                    count: entries.length
+                }),
+                files: [adminAttachment]
+            });
+            dmCount++;
+        } catch (e) {
+            client.logger?.warn?.(localize('staff-management-system', 'log-duty-dm-fail', {
+                user: adminMember.user.tag || adminMember.user.id,
+                error: e.message
+            }));
+        }
+    }
+
+    const activeShifts = await Shift.findAll({ where: { endTime: null } });
+    const onDutyUserIds = [...new Set(activeShifts.map(s => s.userId))];
+    for (const s of activeShifts) {
+        if (s.id) cancelShiftTimers(s.id);
+    }
+
+    await Shift.destroy({ where: {} });
+    await Profile.update({ onDuty: false, onBreak: false, breakStartTime: null }, { where: { onDuty: true } });
+
+    if (config.onDutyRole && guild) {
+        for (const uid of onDutyUserIds) {
+            const member = await guild.members.fetch(uid).catch(() => null);
+            if (member) await member.roles.remove(config.onDutyRole).catch(e => logRoleError(client, 'remove', uid, e));
+        }
+    }
+
+    scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+    scheduleLiveBoardUpdate(client, 'DUTY_LEADERBOARD');
+
+    client.logger?.info?.(localize('staff-management-system', 'log-srv-wipe', {
+        admin: interaction.user.tag || interaction.user.id,
+        staffCount: entries.length,
+        dmCount
+    }));
+
+    const replyAttachment = new AttachmentBuilder(buffer, { name: fileName });
+    return interaction.editReply({
+        content: localize('staff-management-system', 'succ-srv-wipe', {
+            count: entries.length,
+            admins: dmCount
+        }),
+        files: [replyAttachment]
+    });
+}
+
+async function handleServerRecoverConfirm(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const backup = await getStoredBackupMeta(client);
+    if (!backup) {
+        const payload = await buildServerPanelPayload(client, localize('staff-management-system', 'err-srv-no-backup'));
+        return interaction.editReply(payload);
+    }
+
+    return interaction.editReply(buildV2NoticePayload(
+        'GREEN',
+        localize('staff-management-system', 'srv-recover-conf-title'),
+        localize('staff-management-system', 'srv-recover-conf-desc', {
+            count: backup.entries.length,
+            created: dateToDiscordTimestamp(new Date(backup.createdAt), 'f')
+        }),
+        [buildQuickConfirmRow('duty-mgmt_srv-recover-confirm')]
+    ));
+}
+
+async function handleServerRecoverExecute(client, interaction) {
+    const permCheck = checkServerPanelPermission(client, interaction);
+    if (permCheck) return permCheck;
+
+    const backup = await getStoredBackupMeta(client);
+    if (!backup) {
+        const payload = await buildServerPanelPayload(client, localize('staff-management-system', 'err-srv-no-backup'));
+        return interaction.editReply(payload);
+    }
+
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'DUTY_SERVER_ACTION',
+        summary: 'Restored server duty time backup'
+    });
+    if (!arCheck.allowed) {
+        return interaction.editReply(buildV2NoticePayload('RED', null, arCheck.message));
+    }
+
+    const Shift = client.models['staff-management-system']['StaffShift'];
+    const config = getConfig(client, 'shifts') || {};
+    const defaultType = (config.dutyTypes && config.dutyTypes[0]) || 'Staff';
+    const restoreEnd = new Date();
+    let restoredUsers = 0;
+
+    for (const entry of backup.entries) {
+        if (!entry?.userId || !entry.totalSeconds || entry.totalSeconds <= 0) continue;
+        const typeEntries = Object.entries(entry.byType || {}).filter(([, sec]) => sec > 0);
+        if (typeEntries.length > 0) {
+            for (const [type, sec] of typeEntries) {
+                await Shift.create({
+                    userId: entry.userId,
+                    startTime: new Date(restoreEnd.getTime() - sec * 1000),
+                    endTime: restoreEnd,
+                    duration: sec,
+                    type,
+                    endReason: 'BACKUP_RESTORE'
+                });
+            }
+        } else {
+            await Shift.create({
+                userId: entry.userId,
+                startTime: new Date(restoreEnd.getTime() - entry.totalSeconds * 1000),
+                endTime: restoreEnd,
+                duration: entry.totalSeconds,
+                type: defaultType,
+                endReason: 'BACKUP_RESTORE'
+            });
+        }
+        restoredUsers++;
+    }
+
+    await setDutyMeta(client, 'lastBackup', null);
+    scheduleLiveBoardUpdate(client, 'DUTY_LEADERBOARD');
+
+    client.logger?.info?.(localize('staff-management-system', 'log-srv-recover', {
+        admin: interaction.user.tag || interaction.user.id,
+        count: restoredUsers
+    }));
+
+    const payload = await buildServerPanelPayload(
+        client,
+        localize('staff-management-system', 'succ-srv-recover', { count: restoredUsers })
+    );
+    return interaction.editReply(payload);
+}
+
 
 const buttonHandlers = {
     handleDutyStartButton,
+    handleDutyAdminSelect,
     handleDutyAdminAddTimeButton,
+    handleDutyAdminRemoveTimeButton,
+    handleDutyAdminRemoveTimeSubmit,
     handleDutyBreakButton,
     handleDutyEndButton,
     handleDutyDropdown,
@@ -1407,22 +3643,57 @@ const buttonHandlers = {
     handleDutyAdminVoidActive,
     handleDutyAdminVoidAll,
     handleDutyAdminVoidAllSubmit,
-    handleDutyAdminAddTimeSubmit
+    handleDutyAdminAddTimeSubmit,
+    handleShiftEosReportButton,
+    handleShiftCheckinButton,
+    handlePanelOnDutyButton,
+    handlePanelStartTypeSelect,
+    handlePanelBreakButton,
+    handlePanelOffDutyButton,
+    handlePanelMyButton,
+    handleServerSelect,
+    handleServerCancel,
+    handleServerForceOffConfirm,
+    handleServerForceOffExecute,
+    handleServerTransferStart,
+    handleServerTransferSelect,
+    handleServerTransferExecute,
+    handleServerVoidAllModal,
+    handleServerVoidAllSubmit,
+    handleServerWipeModal,
+    handleServerWipeSubmit,
+    handleServerRecoverConfirm,
+    handleServerRecoverExecute
 };
 
 const _test = {
     getLookbackDate,
     canUseDutyAdmin,
+    canUseServerPanel,
     applyBreakElapsedToShift,
-    getQuotaForMember
+    parseShiftBreaks,
+    computeTotalBreakSeconds,
+    computeNetWorkedSeconds,
+    getQuotaForMember,
+    buildDutyBackupData,
+    boardDebounceTimers
 };
 
 module.exports = {
     getLookbackDate,
     canUseDutyAdmin,
+    canUseServerPanel,
     checkDutyAdminPermission,
+    checkServerPanelPermission,
     applyBreakElapsedToShift,
+    parseShiftBreaks,
+    computeTotalBreakSeconds,
+    computeNetWorkedSeconds,
     getQuotaForMember,
+    finalizeActiveShift,
+    scheduleShiftTimers,
+    scheduleBreakTimers,
+    restoreActiveDutyTimers,
     sendShiftEndDm,
     logShiftChange,
     buildDutyManagePayload,
@@ -1431,17 +3702,45 @@ module.exports = {
     buildShiftHistoryPayload,
     buildActiveShiftsPayload,
     buildDutyAdminPayload,
+    buildServerPanelPayload,
+    updateLiveLeaderboard,
+    updateLiveDutyPanel,
+    initDutyLiveBoards,
+    scheduleLiveBoardUpdate,
     handleDutyStartButton,
     handleDutyBreakButton,
     handleDutyEndButton,
     handleDutyHistPageButton,
     handleDutyLbPageButton,
+    handleDutyAdminSelect,
     handleDutyAdminForceEnd,
     handleDutyAdminVoidActive,
     handleDutyAdminVoidAll,
     handleDutyAdminVoidAllSubmit,
     handleDutyAdminAddTimeButton,
     handleDutyAdminAddTimeSubmit,
+    handleDutyAdminRemoveTimeButton,
+    handleDutyAdminRemoveTimeSubmit,
+    handleShiftEosReportButton,
+    handleShiftCheckinButton,
+    handlePanelOnDutyButton,
+    handlePanelStartTypeSelect,
+    handlePanelBreakButton,
+    handlePanelOffDutyButton,
+    handlePanelMyButton,
+    handleServerSelect,
+    handleServerCancel,
+    handleServerForceOffConfirm,
+    handleServerForceOffExecute,
+    handleServerTransferStart,
+    handleServerTransferSelect,
+    handleServerTransferExecute,
+    handleServerVoidAllModal,
+    handleServerVoidAllSubmit,
+    handleServerWipeModal,
+    handleServerWipeSubmit,
+    handleServerRecoverConfirm,
+    handleServerRecoverExecute,
     handleDutyDropdown,
     handleCommonDutyCommand,
     buttonHandlers,

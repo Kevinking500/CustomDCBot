@@ -1,5 +1,6 @@
 const {localize} = require('../../../src/functions/localize');
 const {buildReviewModal} = require('../context-actions');
+const {rejectIfQuarantined} = require('../core/antiRaid');
 
 module.exports.config = {
     name: 'Submit Review',
@@ -16,5 +17,6 @@ module.exports.config = {
  * in events/interactionCreate.js runs submitReview. showModal must be first, so we must NOT defer.
  */
 module.exports.run = async function (interaction) {
+    if (await rejectIfQuarantined(interaction.client, interaction)) return;
     return interaction.showModal(buildReviewModal(interaction.targetUser.id));
 };

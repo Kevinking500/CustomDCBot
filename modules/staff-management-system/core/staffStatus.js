@@ -24,6 +24,7 @@ const {
 } = require('../../../src/functions/helpers');
 const { localize } = require('../../../src/functions/localize');
 const { protectMessage, unprotectMessage } = require('../../../src/functions/protectedMessages');
+const { isFeatureDisabled } = require('./healthCheck');
 const {
     getConfig,
     getSafeChannelId,
@@ -269,6 +270,8 @@ function buildStatusBoardComponents(type) {
 }
 
 async function updateStatusBoard(client, type) {
+    const boardKey = type === 'LOA' ? 'loaBoard' : 'raBoard';
+    if (isFeatureDisabled(client, boardKey) || isFeatureDisabled(client, 'db:LoaRequest') || isFeatureDisabled(client, 'db:StatusListMessage')) return;
     const statusConfig = getConfig(client, 'status');
     if (!isStatusTypeEnabled(statusConfig, type)) return;
 
@@ -334,12 +337,17 @@ async function updateStatusBoard(client, type) {
         msgOpts.allowedMentions = { parse: [] };
 
         if (existingMsg) {
-            await existingMsg.edit(msgOpts);
-        } else {
-            const sent = await channel.send(msgOpts);
-            await record.update({ messageId: sent.id, channelId: channel.id });
-            protectMessage(client, channel.id, sent.id);
+            try {
+                await existingMsg.edit(msgOpts);
+                return;
+            } catch (err) {
+                if (err?.code !== 10008) throw err;
+                unprotectMessage(client, channel.id, existingMsg.id);
+            }
         }
+        const sent = await channel.send(msgOpts);
+        await record.update({ messageId: sent.id, channelId: channel.id });
+        protectMessage(client, channel.id, sent.id);
     } catch (e) {
         client.logger.error(localize('staff-management-system', 'log-board-update-fail', { type, error: e.message }));
     }
@@ -821,6 +829,17 @@ async function handleStatusEndSubmit(client, interaction, type) {
         return interaction.followUp({ content: localize('staff-management-system', 'err-stat-inact', { label: meta.label }), flags: MessageFlags.Ephemeral });
     }
 
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'STATUS_ADMIN_ACTION',
+        targetId: request.userId,
+        summary: `Ended ${type} request #${request.id} early for <@${request.userId}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.followUp({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+    }
+
     const reason = interaction.fields.getTextInputValue('end_reason');
     const member = await interaction.guild.members.fetch(request.userId).catch(() => null);
     if (member && getConfig(client, 'status')[meta.roleKey]) {
@@ -929,6 +948,17 @@ async function handleStatusExtendSubmit(client, interaction, type) {
         return interaction.followUp({ content: localize('staff-management-system', 'err-stat-inact', { label: meta.label }), flags: MessageFlags.Ephemeral });
     }
 
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'STATUS_ADMIN_ACTION',
+        targetId: request.userId,
+        summary: `Extended ${type} request #${request.id} for <@${request.userId}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.followUp({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+    }
+
     const days = parseInt(interaction.fields.getTextInputValue('extend_days'), 10);
     const reason = interaction.fields.getTextInputValue('extend_reason');
     if (isNaN(days) || days <= 0 || days > 180) {
@@ -1030,6 +1060,17 @@ async function handleStatusApproveButton(client, interaction, requestId) {
         return interaction.reply({ content: localize('staff-management-system', 'err-req-expired'), flags: MessageFlags.Ephemeral });
     }
 
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'STATUS_ADMIN_ACTION',
+        targetId: request.userId,
+        summary: `Approved ${request.type} request #${request.id} for <@${request.userId}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+    }
+
     await interaction.deferUpdate();
     const isFuture = new Date(request.startDate) > now;
     if (isFuture) {
@@ -1097,6 +1138,17 @@ async function handleStatusDenySubmit(client, interaction, requestId) {
     if (!request) return interaction.reply({ content: localize('staff-management-system', 'err-no-req'), flags: MessageFlags.Ephemeral });
     if (request.status !== 'PENDING') {
         return interaction.reply({ content: localize('staff-management-system', 'err-req-hndl', { status: formatStatusLabel(request.status) }), flags: MessageFlags.Ephemeral });
+    }
+
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'STATUS_ADMIN_ACTION',
+        targetId: request.userId,
+        summary: `Denied ${request.type} request #${request.id} for <@${request.userId}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
     }
 
     await request.update({ status: 'DENIED', approverId: interaction.user.id, rejectionReason: reason });
@@ -1270,6 +1322,17 @@ async function handleExtensionApprove(client, interaction) {
         return interaction.reply({ content: localize('staff-management-system', 'err-stat-inact', { label: getStatusMeta(request.type).label }), flags: MessageFlags.Ephemeral });
     }
 
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'STATUS_ADMIN_ACTION',
+        targetId: request.userId,
+        summary: `Approved extension (+${days}d) for ${request.type} request #${request.id}`
+    });
+    if (!arCheck.allowed) {
+        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+    }
+
     await interaction.deferUpdate();
     const reasonLabel = localize('staff-management-system', 'general-rsn');
     const reasonField = interaction.message.embeds?.[0]?.fields?.find(f => f.name === reasonLabel);
@@ -1301,6 +1364,17 @@ async function handleExtensionDenySubmit(client, interaction) {
     const requestId = interaction.customId.split('_')[2];
     const request = await client.models['staff-management-system']['LoaRequest'].findByPk(requestId);
     if (!request) return interaction.reply({ content: localize('staff-management-system', 'err-no-req'), flags: MessageFlags.Ephemeral });
+
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'STATUS_ADMIN_ACTION',
+        targetId: request.userId,
+        summary: `Denied extension for ${request.type} request #${request.id}`
+    });
+    if (!arCheck.allowed) {
+        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+    }
 
     const reason = interaction.fields.getTextInputValue('reason');
     const member = await interaction.guild.members.fetch(request.userId).catch(() => null);

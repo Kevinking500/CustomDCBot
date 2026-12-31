@@ -15,6 +15,14 @@ const {
     initActivityCheckAutomation,
     restoreActiveActivityChecks
 } = require('../core/activityChecks');
+const {
+    restoreActiveDutyTimers,
+    initDutyLiveBoards
+} = require('../core/duty');
+const {
+    runStartupSelfCheck,
+    isFeatureDisabled
+} = require('../core/healthCheck');
 const suspension_check_job = 'staff-management-checks';
 
 registerProtectedMessageProvider(async (client) => {
@@ -29,43 +37,53 @@ registerProtectedMessageProvider(async (client) => {
 module.exports.run = async (client) => {
     const guild = client.guilds.cache.get(client.guildID);
     try {
-        const LoaRequest = client.models['staff-management-system']['LoaRequest'];
-        const openRequests = await LoaRequest.findAll({
-            where: {
-                status: { [Op.in]: OPEN_DB_STATUSES.filter(s => s !== 'PENDING') }
-            }
-        });
+        await runStartupSelfCheck(client, guild);
+    } catch (e) {
+        client.logger.error(localize('staff-management-system', 'log-sched-fail', {
+            error: e.message
+        }));
+    }
 
-        const now = new Date();
-        for (const req of openRequests) {
-            if (new Date(req.endDate) <= now) {
-                await expireStatusRequest(client, req);
-            } else if (req.status === 'SCHEDULED' && new Date(req.startDate) <= now) {
-                await activateStatusRequest(client, req);
-            } else if (req.status === 'SCHEDULED') {
-                scheduleStatusStart(client, req);
-                scheduleStatusExpiry(client, req);
-            } else {
-                if (req.status === 'APPROVED') await req.update({ status: 'ACTIVE' });
-                scheduleStatusReminder(client, req);
-                scheduleStatusExpiry(client, req);
+    if (!isFeatureDisabled(client, 'db:LoaRequest')) {
+        try {
+            const LoaRequest = client.models['staff-management-system']['LoaRequest'];
+            const openRequests = await LoaRequest.findAll({
+                where: {
+                    status: { [Op.in]: OPEN_DB_STATUSES.filter(s => s !== 'PENDING') }
+                }
+            });
+
+            const now = new Date();
+            for (const req of openRequests) {
+                if (new Date(req.endDate) <= now) {
+                    await expireStatusRequest(client, req);
+                } else if (req.status === 'SCHEDULED' && new Date(req.startDate) <= now) {
+                    await activateStatusRequest(client, req);
+                } else if (req.status === 'SCHEDULED') {
+                    scheduleStatusStart(client, req);
+                    scheduleStatusExpiry(client, req);
+                } else {
+                    if (req.status === 'APPROVED') await req.update({ status: 'ACTIVE' });
+                    scheduleStatusReminder(client, req);
+                    scheduleStatusExpiry(client, req);
+                }
             }
+        } catch (e) {
+            client.logger.error(localize('staff-management-system', 'log-sched-fail', {
+                error: e.message
+            }));
         }
-    } catch (e) {
-        client.logger.error(localize('staff-management-system', 'log-sched-fail', {
-            error: e.message
-        }));
+
+        try {
+            await updateAllStatusBoards(client);
+        } catch (e) {
+            client.logger.error(localize('staff-management-system', 'log-sched-fail', {
+                error: e.message
+            }));
+        }
     }
 
-    try {
-        await updateAllStatusBoards(client);
-    } catch (e) {
-        client.logger.error(localize('staff-management-system', 'log-sched-fail', {
-            error: e.message
-        }));
-    }
-
-    if (guild) {
+    if (guild && !isFeatureDisabled(client, 'db:Infraction')) {
         try {
             await checkExpiredSuspensions(client, guild);
         } catch (e) {
@@ -75,13 +93,26 @@ module.exports.run = async (client) => {
         }
     }
 
-    try {
-        await restoreActiveActivityChecks(client);
-        initActivityCheckAutomation(client);
-    } catch (e) {
-        client.logger.error(localize('staff-management-system', 'log-sched-fail', {
-            error: e.message
-        }));
+    if (!isFeatureDisabled(client, 'db:ActivityCheck') && !isFeatureDisabled(client, 'activityChecks')) {
+        try {
+            await restoreActiveActivityChecks(client);
+            initActivityCheckAutomation(client);
+        } catch (e) {
+            client.logger.error(localize('staff-management-system', 'log-sched-fail', {
+                error: e.message
+            }));
+        }
+    }
+
+    if (!isFeatureDisabled(client, 'db:StaffShift')) {
+        try {
+            await restoreActiveDutyTimers(client);
+            await initDutyLiveBoards(client);
+        } catch (e) {
+            client.logger.error(localize('staff-management-system', 'log-sched-fail', {
+                error: e.message
+            }));
+        }
     }
 
     const existingJob = schedule.scheduledJobs[suspension_check_job];
@@ -147,7 +178,10 @@ async function checkExpiredSuspensions(client, guild) {
                 }
 
                 if (config.suspensionRole) {
-                    await member.roles.remove(config.suspensionRole).catch(() => {});
+                    await member.roles.remove(config.suspensionRole).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
+                        context: `removing suspension role for ${member.user.tag}`,
+                        error: e.message
+                    })));
                 }
             }
 

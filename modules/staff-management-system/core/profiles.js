@@ -7,6 +7,7 @@
 const {
     ActionRowBuilder,
     ModalBuilder,
+    StringSelectMenuBuilder,
     TextInputBuilder,
     TextInputStyle,
     MessageFlags
@@ -14,6 +15,34 @@ const {
 const { embedTypeV2 } = require('../../../src/functions/helpers');
 const { localize } = require('../../../src/functions/localize');
 const { canViewRecordsOf } = require('./localHelpers');
+
+function buildProfileActionsRow(userId, reviewDmsEnabled, reviewsEnabled) {
+    const options = [
+        {
+            label: localize('staff-management-system', 'prof-opt-edit-intro'),
+            description: localize('staff-management-system', 'prof-opt-edit-intro-desc'),
+            value: 'edit-intro',
+            emoji: '✏️'
+        }
+    ];
+    if (reviewsEnabled) {
+        options.push({
+            label: reviewDmsEnabled
+                ? localize('staff-management-system', 'prof-opt-rev-dm-off')
+                : localize('staff-management-system', 'prof-opt-rev-dm-on'),
+            description: localize('staff-management-system', 'prof-opt-rev-dm-desc'),
+            value: 'toggle-rev-dm',
+            emoji: reviewDmsEnabled ? '🔕' : '🔔'
+        });
+    }
+
+    return new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+            .setCustomId(`staff-mgmt_prof-select_${userId}`)
+            .setPlaceholder(localize('staff-management-system', 'prof-select-ph'))
+            .addOptions(options)
+    );
+}
 
 async function handleProfileView(client, interaction, targetUser) {
     const config = client.configurations['staff-management-system']['profiles'];
@@ -84,7 +113,7 @@ async function handleProfileView(client, interaction, targetUser) {
     });
 
     const reviewsConfig = client.configurations['staff-management-system']['reviews'];
-    const reviewsEnabled = reviewsConfig && reviewsConfig.enableReviews;
+    const reviewsEnabled = Boolean(reviewsConfig && reviewsConfig.enableReviews);
 
     let ratingDisplay = localize('staff-management-system', 'rev-dis-text');
     if (reviewsEnabled) {
@@ -138,6 +167,12 @@ async function handleProfileView(client, interaction, targetUser) {
         return interaction.editReply({
             content: localize('staff-management-system', 'err-prof-empty')
         });
+    }
+
+    if (user.id === interaction.user.id) {
+        const reviewDmsEnabled = profile.reviewDmsEnabled !== false;
+        const actionRow = buildProfileActionsRow(user.id, reviewDmsEnabled, reviewsEnabled).toJSON();
+        msgOpts.components = [...(msgOpts.components || []), actionRow];
     }
 
     await interaction.editReply(msgOpts);
@@ -220,6 +255,34 @@ async function handleProfileEdit(client, interaction) {
     return interaction.showModal(modal);
 }
 
+async function handleProfileSelect(client, interaction, ownerId) {
+    if (interaction.user.id !== ownerId) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-not-yours'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const selected = interaction.values?.[0];
+    if (selected === 'edit-intro') {
+        return handleProfileEdit(client, interaction);
+    }
+
+    if (selected === 'toggle-rev-dm') {
+        await interaction.deferUpdate();
+        const Profile = client.models['staff-management-system']['StaffProfile'];
+        const [profile] = await Profile.findOrCreate({ where: { userId: interaction.user.id } });
+        const nextVal = profile.reviewDmsEnabled === false;
+        await profile.update({ reviewDmsEnabled: nextVal });
+
+        await handleProfileView(client, interaction, interaction.user);
+        return interaction.followUp({
+            content: localize('staff-management-system', nextVal ? 'succ-rev-dm-on' : 'succ-rev-dm-off'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+}
+
 async function handleProfileAdminWipe(client, interaction, targetUser) {
     const profilesConfig = client.configurations['staff-management-system']['profiles'];
     const generalConfig = client.configurations['staff-management-system']['configuration'] || {};
@@ -256,6 +319,17 @@ async function handleProfileAdminWipe(client, interaction, targetUser) {
         });
     }
 
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'PROFILE_WIPE',
+        targetId: targetUser.id,
+        summary: `Wiped staff profile for <@${targetUser.id}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.editReply({ content: arCheck.message });
+    }
+
     const Profile = client.models['staff-management-system']['StaffProfile'];
     await Profile.update({
         customNickname: null,
@@ -273,5 +347,6 @@ async function handleProfileAdminWipe(client, interaction, targetUser) {
 module.exports = {
     handleProfileView,
     handleProfileEdit,
+    handleProfileSelect,
     handleProfileAdminWipe
 };

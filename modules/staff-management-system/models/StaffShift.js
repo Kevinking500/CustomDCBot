@@ -27,6 +27,23 @@ module.exports = class StaffManagementShift extends Model {
                 type: DataTypes.INTEGER,
                 allowNull: false,
                 defaultValue: 0
+            },
+            breaks: {
+                type: DataTypes.TEXT,
+                defaultValue: '[]'
+            },
+            totalBreakSeconds: {
+                type: DataTypes.INTEGER,
+                allowNull: false,
+                defaultValue: 0
+            },
+            endReason: {
+                type: DataTypes.STRING,
+                allowNull: true
+            },
+            autoEndCheckSent: {
+                type: DataTypes.BOOLEAN,
+                defaultValue: false
             }
         }, {
             tableName: 'staff_management_shifts',

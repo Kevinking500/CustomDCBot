@@ -27,6 +27,23 @@ module.exports = class StaffManagementPromotion extends Model {
             messageUrl: {
                 type: DataTypes.STRING,
                 allowNull: true
+            },
+            status: {
+                type: DataTypes.STRING,
+                allowNull: false,
+                defaultValue: 'APPROVED'
+            },
+            approverId: {
+                type: DataTypes.STRING,
+                allowNull: true
+            },
+            approvalChannelId: {
+                type: DataTypes.STRING,
+                allowNull: true
+            },
+            approvalMessageId: {
+                type: DataTypes.STRING,
+                allowNull: true
             }
         }, {
             tableName: 'staff_management_promotions',

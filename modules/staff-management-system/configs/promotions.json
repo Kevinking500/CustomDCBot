@@ -9,6 +9,11 @@
       "displayName": "General logic"
     },
     {
+      "id": "approval",
+      "icon": "fas fa-shield-halved",
+      "displayName": "Approval system"
+    },
+    {
       "id": "messages",
       "icon": "fas fa-comment-dots",
       "displayName": "Announcements"
@@ -18,7 +23,7 @@
     {
       "name": "enablePromotions",
       "category": "logic",
-      "humanName": "Enable Promotions System",
+      "humanName": "Enable promotions system",
       "description": "Enabling this allows staff members to promote users to higher ranks.",
       "type": "boolean",
       "default": true,
@@ -27,10 +32,68 @@
     {
       "name": "autoAddRole",
       "category": "logic",
-      "humanName": "Auto-Add New Role?",
+      "humanName": "Auto-add new role?",
       "description": "If enabled, the bot will automatically give the user the new rank role. Note: This makes your server prone to raids by promoting someone to a role with more dangerous permissions which can be used to do malicious actions. It is recommended to keep this setting disabled.",
       "type": "boolean",
       "default": false
+    },
+    {
+      "name": "requirePromotionApproval",
+      "category": "approval",
+      "humanName": "Require promotion approval?",
+      "description": "If enabled, promotions must be approved before roles are added or announcements are sent.",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "name": "promotionApprovalTier",
+      "category": "approval",
+      "humanName": "Approval staff tier",
+      "description": "Minimum staff tier allowed to approve or deny promotions (users at or above this tier also bypass approval).",
+      "type": "select",
+      "content": [
+        "Supervisor",
+        "Management",
+        "Administrator"
+      ],
+      "default": "Management",
+      "dependsOn": "requirePromotionApproval"
+    },
+    {
+      "name": "promotionApprovalChannel",
+      "category": "approval",
+      "humanName": "Promotion approval channel",
+      "description": "Channel where pending promotion requests are posted for review. Leave empty to use the general log channel.",
+      "type": "channelID",
+      "channelTypes": [
+        "GUILD_TEXT",
+        "GUILD_NEWS"
+      ],
+      "allowNull": true,
+      "dependsOn": "requirePromotionApproval",
+      "default": ""
+    },
+    {
+      "name": "promotionApprovalExemptRoles",
+      "category": "approval",
+      "humanName": "Exempt roles (bypass approval)",
+      "description": "Members with any of these roles can issue promotions directly without approval.",
+      "type": "array",
+      "content": "roleID",
+      "allowNull": true,
+      "dependsOn": "requirePromotionApproval",
+      "default": []
+    },
+    {
+      "name": "promotionApprovalExemptUsers",
+      "category": "approval",
+      "humanName": "Exempt users (bypass approval)",
+      "description": "Specific users who can issue promotions directly without approval.",
+      "type": "array",
+      "content": "userID",
+      "allowNull": true,
+      "dependsOn": "requirePromotionApproval",
+      "default": []
     },
     {
       "name": "promotionsChannel",

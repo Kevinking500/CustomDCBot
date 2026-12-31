@@ -4,6 +4,7 @@ const {
     isSupervisor,
     buildPromoteSelect
 } = require('../context-actions');
+const { rejectIfQuarantined } = require('../core/antiRaid');
 
 module.exports.config = {
     name: 'Promote User',
@@ -21,6 +22,7 @@ module.exports.config = {
  * submit in events/interactionCreate.js runs the shared promoteUser core with the chosen role.
  */
 module.exports.run = async function (interaction) {
+    if (await rejectIfQuarantined(interaction.client, interaction)) return;
     if (!isSupervisor(interaction.client, interaction.member)) return interaction.reply({
         content: localize('staff-management-system', 'err-gen-no-perm'),
         flags: MessageFlags.Ephemeral

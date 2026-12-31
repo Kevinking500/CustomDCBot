@@ -1,12 +1,17 @@
 {
   "filename": "reviews.json",
   "humanName": "Staff Reviews",
-  "description": "Configure the staff rating system and feedback channels.",
+  "description": "Configure the staff rating system, notifications, threads, deletion, and feedback channels.",
   "categories": [
     {
       "id": "settings",
       "icon": "fas fa-gears",
       "displayName": "Settings"
+    },
+    {
+      "id": "threads",
+      "icon": "fas fa-comments",
+      "displayName": "Threads & say thanks"
     },
     {
       "id": "messages",
@@ -18,7 +23,7 @@
     {
       "name": "enableReviews",
       "category": "settings",
-      "humanName": "Enable Reviews System",
+      "humanName": "Enable reviews system",
       "description": "Enabling this unlocks the staff review system, allowing users to submit ratings with feedback for staff members.",
       "type": "boolean",
       "default": true,
@@ -27,7 +32,7 @@
     {
       "name": "reviewLogChannel",
       "category": "settings",
-      "humanName": "Reviews Log Channel",
+      "humanName": "Reviews log channel",
       "description": "Channel where new reviews are posted.",
       "type": "channelID",
       "channelTypes": [
@@ -39,7 +44,7 @@
     {
       "name": "allowSelfRating",
       "category": "settings",
-      "humanName": "Allow Self-Rating?",
+      "humanName": "Allow self-rating?",
       "description": "If enabled, staff can review themselves. This is not recommended to keep a fair review system.",
       "type": "boolean",
       "default": false
@@ -53,13 +58,175 @@
       "default": true
     },
     {
+      "name": "allowReviewDeletion",
+      "category": "settings",
+      "humanName": "Allow deleting invalid reviews",
+      "description": "If enabled, supervisors and management can delete invalid reviews using /staff-management review delete.",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "name": "createReviewThread",
+      "category": "threads",
+      "humanName": "Auto-create discussion thread",
+      "description": "Automatically create a thread on each posted review message so staff can discuss it.",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "name": "reviewThreadName",
+      "category": "threads",
+      "humanName": "Review thread name",
+      "description": "Name template for automatically created review threads. Supports %id%, %staff-name%, %reviewer-name%, and %rating%.",
+      "type": "string",
+      "default": "Review #%id% - %staff-name%",
+      "dependsOn": "createReviewThread"
+    },
+    {
+      "name": "allowSayThanks",
+      "category": "threads",
+      "humanName": "Allow staff to say thanks",
+      "description": "Shows a one-time 'Say thanks' button (inside the review thread when enabled, otherwise on the review message) that sends a DM to the reviewer.",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "name": "sayThanksMessage",
+      "category": "threads",
+      "humanName": "Say thanks DM message",
+      "description": "The DM sent to the review author when the reviewed staff member clicks 'Say thanks'.",
+      "type": "string",
+      "allowEmbed": true,
+      "dependsOn": "allowSayThanks",
+      "params": [
+        {
+          "name": "staff-mention",
+          "description": "Mention of the reviewed staff member"
+        },
+        {
+          "name": "staff-name",
+          "description": "Username of the reviewed staff member"
+        },
+        {
+          "name": "reviewer-mention",
+          "description": "Mention of the reviewer"
+        },
+        {
+          "name": "stars",
+          "description": "Amount of stars rated in emoji's"
+        },
+        {
+          "name": "rating",
+          "description": "Amount of stars rated in text (1-5)"
+        },
+        {
+          "name": "id",
+          "description": "The review ID"
+        },
+        {
+          "name": "message",
+          "description": "Optional personal message added by the staff member"
+        },
+        {
+          "name": "staff-avatar",
+          "description": "The staff member's profile picture (URL)",
+          "isImage": true
+        }
+      ],
+      "default": {
+        "_schema": "v3",
+        "embeds": [
+          {
+            "author": {
+              "name": "Review #%id%"
+            },
+            "title": "💌 Thank you for your review!",
+            "description": "%staff-mention% said thanks for your **%stars%** (%rating%/5) review!",
+            "color": "#2ecc71",
+            "thumbnailURL": "%staff-avatar%"
+          }
+        ]
+      }
+    },
+    {
+      "name": "dmReviewedStaff",
+      "category": "messages",
+      "humanName": "DM reviewed staff member",
+      "description": "Send a DM notification to the staff member when they receive a review (they can opt out from the DM or their staff profile).",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "name": "reviewDmMessage",
+      "category": "messages",
+      "humanName": "Review notification DM message",
+      "description": "The DM sent to a staff member when they receive a review. The embed color automatically changes based on the rating (1-5 stars).",
+      "type": "string",
+      "allowEmbed": true,
+      "dependsOn": "dmReviewedStaff",
+      "params": [
+        {
+          "name": "staff-mention",
+          "description": "Mention of the staff member"
+        },
+        {
+          "name": "reviewer-mention",
+          "description": "Mention of the reviewer"
+        },
+        {
+          "name": "stars",
+          "description": "Amount of stars rated in emoji's"
+        },
+        {
+          "name": "rating",
+          "description": "Amount of stars rated in text (1-5)"
+        },
+        {
+          "name": "comment",
+          "description": "The review's text"
+        },
+        {
+          "name": "id",
+          "description": "The review ID"
+        },
+        {
+          "name": "staff-avatar",
+          "description": "The staff member's profile picture (URL)",
+          "isImage": true
+        },
+        {
+          "name": "reviewer-avatar",
+          "description": "The reviewer's profile picture (URL)",
+          "isImage": true
+        }
+      ],
+      "default": {
+        "_schema": "v3",
+        "embeds": [
+          {
+            "author": {
+              "name": "Review #%id%"
+            },
+            "title": "🌟 You received a new review",
+            "description": "**Reviewed by:** %reviewer-mention%\n**Rating:** %stars% (%rating%/5)\n**Comment:**\n%comment%\n\n-# You can disable or re-enable review DMs anytime from your staff profile.",
+            "color": "#f1c40f",
+            "thumbnailURL": "%reviewer-avatar%"
+          }
+        ]
+      }
+    },
+    {
       "name": "ratingMessage",
       "category": "messages",
-      "humanName": "Review Message",
-      "description": "The message sent when a review is submitted.",
+      "humanName": "Review message",
+      "description": "The message sent when a review is submitted. The embed color automatically changes based on the rating (1-5 stars).",
       "type": "string",
       "allowEmbed": true,
       "params": [
+        {
+          "name": "id",
+          "description": "The review ID"
+        },
         {
           "name": "staff-mention",
           "description": "Mention of the staff member"
@@ -96,7 +263,10 @@
         "content": "%staff-mention%",
         "embeds": [
           {
-            "title": "🌟 New Staff Rating",
+            "author": {
+              "name": "Review #%id%"
+            },
+            "title": "🌟 New staff rating",
             "description": "**Staff:** %staff-mention%\n**Rated by:** %reviewer-mention%\n\n**Rating:** %stars% (%rating%/5)\n**Comment:**\n%comment%",
             "color": "#f1c40f",
             "thumbnailURL": "%staff-avatar%"

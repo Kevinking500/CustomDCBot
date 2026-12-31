@@ -57,7 +57,9 @@ const mockActivityChecks = {
 
 const mockReviews = {
     submitReview: jest.fn().mockResolvedValue(),
-    getReviewHistory: jest.fn().mockResolvedValue()
+    getReviewHistory: jest.fn().mockResolvedValue(),
+    deleteReview: jest.fn().mockResolvedValue(),
+    handleReviewBlocklistCommand: jest.fn().mockResolvedValue()
 };
 
 jest.mock('../../modules/staff-management-system/core/localHelpers', () => mockLocalHelpers);

@@ -5,13 +5,17 @@ const {
     handleCommonDutyCommand,
     buildActiveShiftsPayload,
     buildDutyAdminPayload,
+    buildServerPanelPayload,
+    canUseServerPanel,
     buttonHandlers,
     _test
 } = require('../core/duty');
+const { rejectIfQuarantined } = require('../core/antiRaid');
 
 module.exports.autoComplete = {
     'manage': {
         'type': async function (interaction) {
+            if (await rejectIfQuarantined(interaction.client, interaction)) return;
             const config = getConfig(interaction.client, 'shifts');
             const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0
                 ? config.dutyTypes
@@ -27,6 +31,7 @@ module.exports.autoComplete = {
     },
     'leaderboard': {
         'type': async function (interaction) {
+            if (await rejectIfQuarantined(interaction.client, interaction)) return;
             const config = getConfig(interaction.client, 'shifts');
             const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0
                 ? config.dutyTypes
@@ -43,6 +48,7 @@ module.exports.autoComplete = {
     },
     'time': {
         'type': async function (interaction) {
+            if (await rejectIfQuarantined(interaction.client, interaction)) return;
             const config = getConfig(interaction.client, 'shifts');
             const dutyTypes = config.dutyTypes && config.dutyTypes.length > 0
                 ? config.dutyTypes
@@ -60,6 +66,7 @@ module.exports.autoComplete = {
 };
 
 module.exports.beforeSubcommand = async function (interaction) {
+    if (await rejectIfQuarantined(interaction.client, interaction)) return;
     await interaction.deferReply({
         flags: MessageFlags.Ephemeral
     });
@@ -67,19 +74,24 @@ module.exports.beforeSubcommand = async function (interaction) {
 
 module.exports.subcommands = {
     'manage': async function (i) {
+        if (i._smsQuarantined || await rejectIfQuarantined(i.client, i)) return;
         await handleCommonDutyCommand(i, 'manage');
     },
     'active': async function (i) {
+        if (i._smsQuarantined || await rejectIfQuarantined(i.client, i)) return;
         const payload = await buildActiveShiftsPayload(i.client);
         await i.editReply(payload);
     },
     'leaderboard': async function (i) {
+        if (i._smsQuarantined || await rejectIfQuarantined(i.client, i)) return;
         await handleCommonDutyCommand(i, 'leaderboard');
     },
     'time': async function (i) {
+        if (i._smsQuarantined || await rejectIfQuarantined(i.client, i)) return;
         await handleCommonDutyCommand(i, 'time');
     },
     'admin': async function (i) {
+        if (i._smsQuarantined || await rejectIfQuarantined(i.client, i)) return;
         const config = getConfig(i.client, 'shifts');
         if (!config || !config.enableShifts) return i.editReply({
             content: localize('staff-management-system', 'err-sh-dis')
@@ -97,6 +109,20 @@ module.exports.subcommands = {
         });
 
         const payload = await buildDutyAdminPayload(i.client, target, i.member);
+        await i.editReply(payload);
+    },
+    'server-panel': async function (i) {
+        if (i._smsQuarantined || await rejectIfQuarantined(i.client, i)) return;
+        const config = getConfig(i.client, 'shifts');
+        if (!config || !config.enableShifts) return i.editReply({
+            content: localize('staff-management-system', 'err-sh-dis')
+        });
+
+        if (!canUseServerPanel(i.client, i.member)) return i.editReply({
+            content: localize('staff-management-system', 'err-no-perm')
+        });
+
+        const payload = await buildServerPanelPayload(i.client);
         await i.editReply(payload);
     }
 };
@@ -169,6 +195,11 @@ module.exports.config = {
                     required: true
                 }
             ]
+        },
+        {
+            type: 'SUB_COMMAND',
+            name: 'server-panel',
+            description: localize('staff-management-system', 'cmd-desc-duty-srv-panel')
         }
     ]
 };

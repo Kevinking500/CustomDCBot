@@ -1,0 +1,117 @@
+{
+  "filename": "anti-raid-rules.json",
+  "humanName": "Anti-raid rules",
+  "description": "Adjust ratelimit settings for sensitive actions to prevent a possible server raid before it happens.",
+  "configElements": true,
+  "configElementName": {
+    "one": "Anti-raid rule",
+    "more": "Anti-raid rules"
+  },
+  "warningBanner": "Rules are checked before sensitive actions run. Discord Administrators are NOT exempt unless listed in exempt users in the Anti-raid protection tab. Setting a block or quarantine duration to 0 keeps it active until manually lifted.",
+  "content": [
+    {
+      "name": "enabled",
+      "humanName": "Enable rule",
+      "description": "Toggle this anti-raid rule on or off.",
+      "type": "boolean",
+      "elementToggle": true,
+      "default": true
+    },
+    {
+      "name": "ruleName",
+      "humanName": "Rule name (optional)",
+      "description": "A short label shown in alert embeds to identify this rule (for example, 'Mass promotion guard').",
+      "type": "string",
+      "optional": true,
+      "allowNull": true,
+      "maxLength": 80,
+      "default": ""
+    },
+    {
+      "name": "action",
+      "humanName": "Monitored action",
+      "description": "Which action this rule tracks. Use 'All sensitive actions combined' to catch mixed multi-action raids.",
+      "type": "select",
+      "content": [
+        { "value": "PROMOTION", "displayName": "Promotions (issue or approve)" },
+        { "value": "INFRACTION", "displayName": "Infractions (warnings, strikes, demotions)" },
+        { "value": "SUSPENSION", "displayName": "Suspensions" },
+        { "value": "TERMINATION", "displayName": "Automated terminations" },
+        { "value": "VOID_INFRACTION", "displayName": "Voiding infractions or suspensions" },
+        { "value": "DATA_DELETION", "displayName": "User data deletions" },
+        { "value": "DUTY_ADMIN_ADJUST", "displayName": "Duty admin adjustments" },
+        { "value": "DUTY_SERVER_ACTION", "displayName": "Duty server-wide actions" },
+        { "value": "REVIEW_DELETE", "displayName": "Deleting reviews" },
+        { "value": "REVIEW_BLOCK", "displayName": "Blocking reviewers" },
+        { "value": "PROFILE_WIPE", "displayName": "Wiping staff profiles" },
+        { "value": "ACTIVITY_CHECK_CONTROL", "displayName": "Starting or ending activity checks" },
+        { "value": "STATUS_ADMIN_ACTION", "displayName": "Managing LoA/RA requests" },
+        { "value": "ALL_SENSITIVE_ACTIONS", "displayName": "All sensitive actions combined" }
+      ],
+      "default": "PROMOTION"
+    },
+    {
+      "name": "maxActions",
+      "humanName": "Maximum allowed actions",
+      "description": "Number of actions allowed within the timeframe before this rule triggers and blocks the next attempt (for example, 3 allows 3 actions and blocks the 4th).",
+      "type": "integer",
+      "minValue": 1,
+      "maxValue": 1000,
+      "default": 5
+    },
+    {
+      "name": "timeframeMinutes",
+      "humanName": "Timeframe (minutes)",
+      "description": "Rolling time window in minutes during which actions are counted.",
+      "type": "integer",
+      "minValue": 1,
+      "maxValue": 10080,
+      "default": 10
+    },
+    {
+      "name": "scope",
+      "humanName": "Block scope",
+      "description": "USER counts and blocks the offending user only. SERVER counts all users combined and locks the action for the whole server. USER_AND_SERVER counts the offending user and blocks both that user and the entire server.",
+      "type": "select",
+      "content": [
+        { "value": "USER", "displayName": "User only (counts this user)" },
+        { "value": "SERVER", "displayName": "Entire server (counts all users combined)" },
+        { "value": "USER_AND_SERVER", "displayName": "User and entire server (counts this user)" }
+      ],
+      "default": "USER"
+    },
+    {
+      "name": "blockDurationMinutes",
+      "humanName": "Action block duration (minutes)",
+      "description": "How long the user or server stays blocked from this action once triggered. Set to 0 for an indefinite block until manually lifted.",
+      "type": "integer",
+      "minValue": 0,
+      "maxValue": 43200,
+      "default": 60
+    },
+    {
+      "name": "triggerQuarantine",
+      "humanName": "Quarantine user from entire module",
+      "description": "If enabled, triggering this rule denies the user access to every command and interaction in the Staff Management module.",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "name": "quarantineDurationMinutes",
+      "humanName": "Quarantine duration (minutes)",
+      "description": "How long the module-wide quarantine lasts. Set to 0 to keep the user quarantined until manually lifted.",
+      "type": "integer",
+      "minValue": 0,
+      "maxValue": 43200,
+      "dependsOn": "triggerQuarantine",
+      "default": 0
+    },
+    {
+      "name": "sendAlert",
+      "humanName": "Send forensic alert embed",
+      "description": "Posts a detailed timeline embed with exact timestamps to the alert channel when this rule triggers.",
+      "type": "boolean",
+      "default": true
+    }
+  ]
+}

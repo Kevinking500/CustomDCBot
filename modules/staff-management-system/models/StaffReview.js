@@ -28,6 +28,19 @@ module.exports = class StaffManagementReview extends Model {
             messageUrl: {
                 type: DataTypes.STRING,
                 allowNull: true
+            },
+            threadId: {
+                type: DataTypes.STRING,
+                allowNull: true
+            },
+            thanksSent: {
+                type: DataTypes.BOOLEAN,
+                allowNull: false,
+                defaultValue: false
+            },
+            thanksMessageId: {
+                type: DataTypes.STRING,
+                allowNull: true
             }
         }, {
             tableName: 'staff_management_reviews',

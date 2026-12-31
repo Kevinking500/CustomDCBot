@@ -234,12 +234,38 @@ function formatStatusLabel(status) {
     }
 }
 
+function formatFriendlyDiscordError(err, fallbackKey = 'err-internal', permissionHint = null) {
+    const code = err?.code;
+    const status = err?.status;
+    if (code === 50013) {
+        return permissionHint
+            ? localize('staff-management-system', 'err-missing-perm-specific', { permission: permissionHint })
+            : localize('staff-management-system', 'err-missing-perm');
+    }
+    if (code === 50001) return localize('staff-management-system', 'err-missing-access');
+    if (code === 50006) return localize('staff-management-system', 'err-empty-message');
+    if (code === 50007) return localize('staff-management-system', 'err-dm-closed');
+    if (code === 50024) return localize('staff-management-system', 'err-invalid-channel-type');
+    if (code === 50035) return localize('staff-management-system', 'err-invalid-form');
+    if (code === 10003) return localize('staff-management-system', 'err-unknown-channel');
+    if (code === 10007) return localize('staff-management-system', 'err-unknown-member');
+    if (code === 10008) return localize('staff-management-system', 'err-unknown-message');
+    if (code === 10011) return localize('staff-management-system', 'err-unknown-role');
+    if (code === 10013) return localize('staff-management-system', 'err-unknown-user');
+    if (code === 10062) return localize('staff-management-system', 'err-interaction-expired');
+    if (code === 40005) return localize('staff-management-system', 'err-file-too-large');
+    if (code === 40060) return localize('staff-management-system', 'err-interaction-ack');
+    if (status === 429 || code === 20016 || code === 20028) return localize('staff-management-system', 'err-rate-limited');
+    return localize('staff-management-system', fallbackKey);
+}
+
 module.exports = {
     getConfig,
     getSafeChannelId,
     parseDurationToDays,
     parseStartDateInput,
     formatStatusLabel,
+    formatFriendlyDiscordError,
     applyFooter,
     formatRoleMentions,
     checkStaffPermissions,

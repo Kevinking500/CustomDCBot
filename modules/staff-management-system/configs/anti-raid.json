@@ -1,0 +1,135 @@
+{
+  "filename": "anti-raid.json",
+  "humanName": "Anti-raid protection",
+  "description": "Protect your server against internal staff abuse and raids triggered through the Staff Management module.",
+  "warningBanner": "This protects actions executed through the Staff Management module. Native Discord permissions (such as Administrator or Manage Roles) can still be abused outside this module.",
+  "categories": [
+    {
+      "id": "general",
+      "icon": "fas fa-shield-halved",
+      "displayName": "General protection"
+    },
+    {
+      "id": "alerts",
+      "icon": "fas fa-bell",
+      "displayName": "Alerts & escalation"
+    },
+    {
+      "id": "quarantine",
+      "icon": "fas fa-user-lock",
+      "displayName": "Quarantine & exemptions"
+    }
+  ],
+  "content": [
+    {
+      "name": "enableAntiRaid",
+      "category": "general",
+      "humanName": "Enable anti-raid system",
+      "description": "Master toggle for anti-raid rules, automatic action locks, quarantines, and forensic alerts.",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "name": "enableHierarchySafeguard",
+      "category": "general",
+      "humanName": "Enable role hierarchy safeguard",
+      "description": "Prevents staff members from infracting, suspending, or automatically terminating anyone with a role equal to or higher than their own (server Administrators bypass this). Strongly recommended to prevent raids.",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "name": "blockSelfVoidInfraction",
+      "category": "general",
+      "humanName": "Block voiding own infractions",
+      "description": "Prevents staff members from voiding their own infractions or suspensions to cover their tracks (the server owner and exempt users bypass this).",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "name": "autoPauseServerOnQuarantine",
+      "category": "general",
+      "humanName": "Lock triggering action server-wide on quarantine",
+      "description": "When an automatic rule quarantines a user, also blocks that single triggering action (for example, Promotions or Data deletions) for everyone in the server except the server owner and exempt users. The lock lasts for the longest action block duration of the triggered rule(s), or until manually unlocked if set to 0. Other module actions stay usable. Does not apply to manual quarantines.",
+      "type": "boolean",
+      "dependsOn": "enableAntiRaid",
+      "default": false
+    },
+    {
+      "name": "evidenceRetentionHours",
+      "category": "general",
+      "humanName": "Audit evidence retention (hours)",
+      "description": "How long sensitive action records are kept in the database for rolling rule windows and forensic alert timelines.",
+      "type": "integer",
+      "minValue": 1,
+      "maxValue": 720,
+      "dependsOn": "enableAntiRaid",
+      "default": 24
+    },
+    {
+      "name": "alertChannel",
+      "category": "alerts",
+      "humanName": "Raid alert channel",
+      "description": "Channel where raid alert embeds and exact action timelines are sent. Leave empty to fall back to the general log channel.",
+      "type": "channelID",
+      "content": [
+        "GUILD_TEXT",
+        "GUILD_NEWS"
+      ],
+      "allowNull": true,
+      "dependsOn": "enableAntiRaid",
+      "default": ""
+    },
+    {
+      "name": "pingHereOnAlert",
+      "category": "alerts",
+      "humanName": "Ping @here on alert",
+      "description": "Include an @here ping in anti-raid alert messages when a rule triggers.",
+      "type": "boolean",
+      "dependsOn": "enableAntiRaid",
+      "default": true
+    },
+    {
+      "name": "pingManagementOnAlert",
+      "category": "alerts",
+      "humanName": "Ping management roles on alert",
+      "description": "Mention your configured management roles in anti-raid alert messages when a rule triggers.",
+      "type": "boolean",
+      "dependsOn": "enableAntiRaid",
+      "default": true
+    },
+    {
+      "name": "dmAlertAdmins",
+      "category": "alerts",
+      "humanName": "DM Administrators on alert",
+      "description": "Also send anti-raid alerts via DM to server Administrators (excluding the offending user) so alerts cannot be hidden by deleting the channel message.",
+      "type": "boolean",
+      "dependsOn": "enableAntiRaid",
+      "default": true
+    },
+    {
+      "name": "unquarantinePermission",
+      "category": "quarantine",
+      "humanName": "Anti-raid management permission",
+      "description": "Who can view anti-raid status, lift quarantines, unlock actions, and issue manual quarantines. The Discord server owner always has access as a fallback.",
+      "type": "select",
+      "content": [
+        "OwnerOnly",
+        "Administrator",
+        "Management"
+      ],
+      "dependsOn": "enableAntiRaid",
+      "default": "Administrator"
+    },
+    {
+      "name": "exemptUsers",
+      "category": "quarantine",
+      "humanName": "Exempt users",
+      "description": "Trusted users who bypass automatic anti-raid rules and quarantine. Discord Administrators are NOT exempt unless listed here (the server owner always bypasses quarantine).",
+      "type": "array",
+      "content": "userID",
+      "allowNull": true,
+      "dependsOn": "enableAntiRaid",
+      "default": []
+    }
+  ]
+}

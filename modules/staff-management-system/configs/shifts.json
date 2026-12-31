@@ -1,7 +1,7 @@
 {
   "filename": "shifts.json",
   "humanName": "Shift Management",
-  "description": "Configure shift requirements, duty roles, leaderboards, and quotas.",
+  "description": "Configure shift requirements, duty roles, breaks, leaderboards, live panels, and quotas.",
   "categories": [
     {
       "id": "settings",
@@ -9,9 +9,19 @@
       "displayName": "Shift Settings"
     },
     {
+      "id": "breaks",
+      "icon": "fas fa-mug-hot",
+      "displayName": "Break Settings"
+    },
+    {
       "id": "leaderboard",
       "icon": "fas fa-ranking-stars",
       "displayName": "Leaderboard"
+    },
+    {
+      "id": "panel",
+      "icon": "fas fa-clipboard-user",
+      "displayName": "Live Duty Panel"
     },
     {
       "id": "quotas",
@@ -64,6 +74,111 @@
       "minValue": 0
     },
     {
+      "name": "autoEndShiftHours",
+      "category": "settings",
+      "humanName": "Auto-End Shift After (hours)",
+      "description": "Automatically end an active shift after this many hours to prevent shift farming. A check-in DM is sent 15 minutes before auto-ending. Set to 0 to disable.",
+      "type": "integer",
+      "default": 0,
+      "minValue": 0,
+      "maxValue": 48
+    },
+    {
+      "name": "autoEndCountsTowardTime",
+      "category": "settings",
+      "humanName": "Auto-Ended Shifts Count Toward Time",
+      "description": "If enabled, shifts that are automatically ended after hitting the max duration still save their recorded duty time.",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "name": "enableBreaks",
+      "category": "breaks",
+      "humanName": "Enable Breaks",
+      "description": "Allows staff members to take breaks during active shifts.",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "name": "maxBreakDuration",
+      "category": "breaks",
+      "humanName": "Max Single Break Duration (minutes)",
+      "description": "Maximum duration allowed for a single break. Set to 0 for unlimited.",
+      "type": "integer",
+      "default": 0,
+      "minValue": 0,
+      "maxValue": 480,
+      "dependsOn": "enableBreaks"
+    },
+    {
+      "name": "maxTotalBreakDuration",
+      "category": "breaks",
+      "humanName": "Max Total Break Duration per Shift (minutes)",
+      "description": "Maximum cumulative break time allowed across an entire shift. Set to 0 for unlimited.",
+      "type": "integer",
+      "default": 0,
+      "minValue": 0,
+      "maxValue": 1440,
+      "dependsOn": "enableBreaks"
+    },
+    {
+      "name": "maxBreakCount",
+      "category": "breaks",
+      "humanName": "Max Breaks per Shift",
+      "description": "Maximum number of breaks a staff member can take during one shift. Set to 0 for unlimited.",
+      "type": "integer",
+      "default": 0,
+      "minValue": 0,
+      "maxValue": 100,
+      "dependsOn": "enableBreaks"
+    },
+    {
+      "name": "minDutyTimeBeforeBreak",
+      "category": "breaks",
+      "humanName": "Min On-Duty Time Before Break (minutes)",
+      "description": "Minimum time a staff member must be on duty before starting a break. Set to 0 for no minimum.",
+      "type": "integer",
+      "default": 0,
+      "minValue": 0,
+      "maxValue": 480,
+      "dependsOn": "enableBreaks"
+    },
+    {
+      "name": "breakCooldown",
+      "category": "breaks",
+      "humanName": "Break Cooldown (minutes)",
+      "description": "Cooldown after ending a break before another break can be started. Set to 0 for no cooldown.",
+      "type": "integer",
+      "default": 0,
+      "minValue": 0,
+      "maxValue": 240,
+      "dependsOn": "enableBreaks"
+    },
+    {
+      "name": "maxBreakAction",
+      "category": "breaks",
+      "humanName": "Action When Break Limit Is Reached",
+      "description": "What happens automatically when a break reaches its maximum allowed duration.",
+      "type": "select",
+      "content": [
+        "Auto-resume shift",
+        "Auto-end shift"
+      ],
+      "default": "Auto-resume shift",
+      "dependsOn": "enableBreaks"
+    },
+    {
+      "name": "breakWarningMinutes",
+      "category": "breaks",
+      "humanName": "Break Warning DM (minutes before limit)",
+      "description": "Send a DM warning this many minutes before a break hits its configured limit. Set to 0 to disable.",
+      "type": "integer",
+      "default": 5,
+      "minValue": 0,
+      "maxValue": 60,
+      "dependsOn": "enableBreaks"
+    },
+    {
       "name": "enableLeaderboard",
       "category": "leaderboard",
       "humanName": "Enable duty leaderboard",
@@ -84,6 +199,69 @@
       ],
       "default": "Weekly",
       "dependsOn": "enableLeaderboard"
+    },
+    {
+      "name": "leaderboardChannel",
+      "category": "leaderboard",
+      "humanName": "Live Leaderboard Channel",
+      "description": "Optional channel where a live duty leaderboard embed is kept updated automatically (10s debounce after shift changes).",
+      "type": "channelID",
+      "channelTypes": [
+        "GUILD_TEXT",
+        "GUILD_NEWS"
+      ],
+      "default": "",
+      "allowNull": true,
+      "dependsOn": "enableLeaderboard"
+    },
+    {
+      "name": "dutyPanelChannel",
+      "category": "panel",
+      "humanName": "Live Duty Panel Channel",
+      "description": "Optional channel where a live duty shifts panel embed (with Go On Duty, Break, and Go Off Duty buttons) is kept updated every 5 minutes and on shift changes.",
+      "type": "channelID",
+      "channelTypes": [
+        "GUILD_TEXT",
+        "GUILD_NEWS"
+      ],
+      "default": "",
+      "allowNull": true
+    },
+    {
+      "name": "dutyPanelMessage",
+      "category": "panel",
+      "humanName": "Live Duty Panel Embed",
+      "description": "Customizable message for the live duty shifts panel.",
+      "type": "string",
+      "allowEmbed": true,
+      "params": [
+        {
+          "name": "active-list",
+          "description": "Active staff grouped by shift type."
+        },
+        {
+          "name": "total-on-duty",
+          "description": "Total number of staff currently on duty."
+        },
+        {
+          "name": "total-on-break",
+          "description": "Total number of staff currently on break."
+        },
+        {
+          "name": "next-update",
+          "description": "Discord relative timestamp of the next scheduled 5-minute refresh."
+        }
+      ],
+      "default": {
+        "_schema": "v3",
+        "embeds": [
+          {
+            "title": "🟢 Live Staff Duty Panel",
+            "description": "**On Duty:** %total-on-duty% | **On Break:** %total-on-break%\n**Next Refresh:** %next-update%\n\n%active-list%",
+            "color": "#2ecc71"
+          }
+        ]
+      }
     },
     {
       "name": "enableQuotas",

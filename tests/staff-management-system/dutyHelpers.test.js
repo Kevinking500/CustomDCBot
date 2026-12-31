@@ -154,18 +154,27 @@ describe('getQuotaForMember', () => {
 });
 
 describe('applyBreakElapsedToShift', () => {
-    test('pushes the shift start forward by the elapsed break', async () => {
+    test('records break start/end in breaks JSON and updates totalBreakSeconds without mutating startTime', async () => {
         const start = new Date('2024-01-01T00:00:00Z');
         const update = jest.fn().mockResolvedValue();
         const shift = {
             startTime: start,
+            breaks: '[]',
+            totalBreakSeconds: 0,
             update
         };
         const breakStart = new Date('2024-01-01T00:00:00Z');
         const now = new Date('2024-01-01T00:10:00Z'); // 10 minutes of break
         await applyBreakElapsedToShift(shift, breakStart, now);
-        const newStart = update.mock.calls[0][0].startTime;
-        expect(newStart.getTime() - start.getTime()).toBe(10 * 60 * 1000);
+        const call = update.mock.calls[0][0];
+        expect(call.startTime).toBeUndefined();
+        expect(call.totalBreakSeconds).toBe(600);
+        const parsed = JSON.parse(call.breaks);
+        expect(parsed).toEqual([{
+            start: breakStart.toISOString(),
+            end: now.toISOString()
+        }]);
+        expect(shift.startTime).toBe(start);
     });
 
     test('does nothing without an active shift or break start', async () => {
@@ -187,6 +196,36 @@ describe('applyBreakElapsedToShift', () => {
         await applyBreakElapsedToShift(shift, new Date(Date.now() + 60000)); // future
         await applyBreakElapsedToShift(shift, 'not-a-date');
         expect(update).not.toHaveBeenCalled();
+    });
+});
+
+describe('computeNetWorkedSeconds & canUseServerPanel', () => {
+    const { computeNetWorkedSeconds, canUseServerPanel } = duty._test;
+
+    test('subtracts recorded and in-progress break seconds from elapsed time', () => {
+        const start = new Date('2024-01-01T00:00:00Z');
+        const now = new Date('2024-01-01T01:00:00Z'); // 3600s wall clock
+        const shift = { startTime: start, totalBreakSeconds: 600 }; // 10m completed break
+        const profile = { onBreak: true, breakStartTime: new Date('2024-01-01T00:50:00Z') }; // 10m current break
+        expect(computeNetWorkedSeconds(shift, profile, now)).toBe(2400);
+    });
+
+    test('canUseServerPanel allows management and admins, denies supervisors and plain staff', () => {
+        const c = {
+            configurations: {
+                'staff-management-system': {
+                    configuration: { staffRoles: ['s'], supervisorRoles: ['sup'], managementRoles: ['mgmt'] }
+                }
+            }
+        };
+        const mk = (roles, admin = false) => ({
+            permissions: { has: (p) => admin && p === 'Administrator' },
+            roles: { cache: { some: (fn) => roles.some(id => fn({ id })) } }
+        });
+        expect(canUseServerPanel(c, mk(['mgmt']))).toBe(true);
+        expect(canUseServerPanel(c, mk([], true))).toBe(true);
+        expect(canUseServerPanel(c, mk(['sup']))).toBe(false);
+        expect(canUseServerPanel(c, mk(['s']))).toBe(false);
     });
 });
 

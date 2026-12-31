@@ -18,8 +18,10 @@ const {
     generateStatusHistoryResponse,
     handleStatusHistPage
 } = require('../core/staffStatus');
+const { rejectIfQuarantined } = require('../core/antiRaid');
 
 module.exports.beforeSubcommand = async function (interaction) {
+    if (await rejectIfQuarantined(interaction.client, interaction)) return;
     if (!interaction.replied && !interaction.deferred) {
         await interaction.deferReply({
             flags: MessageFlags.Ephemeral
@@ -30,6 +32,7 @@ module.exports.beforeSubcommand = async function (interaction) {
 module.exports.subcommands = {
     'loa': {
         'request': async function (interaction) {
+            if (interaction._smsQuarantined || await rejectIfQuarantined(interaction.client, interaction)) return;
             const duration = interaction.options.getString('duration');
             const reason = interaction.options.getString('reason');
             const startDate = interaction.options.getString('start-date');
@@ -37,14 +40,17 @@ module.exports.subcommands = {
             await handleStatusRequest(interaction.client, interaction, 'LOA', duration, reason, startDate, note);
         },
         'view': async function (interaction) {
+            if (interaction._smsQuarantined || await rejectIfQuarantined(interaction.client, interaction)) return;
             const user = interaction.options.getUser('user') || interaction.user;
             await handleStatusView(interaction.client, interaction, 'LOA', user);
         },
         'list': async function (interaction) {
+            if (interaction._smsQuarantined || await rejectIfQuarantined(interaction.client, interaction)) return;
             const filter = interaction.options.getString('filter');
             await handleStatusList(interaction.client, interaction, 'LOA', filter);
         },
         'admin': async function (interaction) {
+            if (interaction._smsQuarantined || await rejectIfQuarantined(interaction.client, interaction)) return;
             const user = interaction.options.getMember('user');
             if (!user) return interaction.editReply({
                 content: localize('staff-management-system', 'err-no-mem')
@@ -54,6 +60,7 @@ module.exports.subcommands = {
     },
     'ra': {
         'request': async function (interaction) {
+            if (interaction._smsQuarantined || await rejectIfQuarantined(interaction.client, interaction)) return;
             const duration = interaction.options.getString('duration');
             const reason = interaction.options.getString('reason');
             const startDate = interaction.options.getString('start-date');
@@ -61,14 +68,17 @@ module.exports.subcommands = {
             await handleStatusRequest(interaction.client, interaction, 'RA', duration, reason, startDate, note);
         },
         'view': async function (interaction) {
+            if (interaction._smsQuarantined || await rejectIfQuarantined(interaction.client, interaction)) return;
             const user = interaction.options.getUser('user') || interaction.user;
             await handleStatusView(interaction.client, interaction, 'RA', user);
         },
         'list': async function (interaction) {
+            if (interaction._smsQuarantined || await rejectIfQuarantined(interaction.client, interaction)) return;
             const filter = interaction.options.getString('filter');
             await handleStatusList(interaction.client, interaction, 'RA', filter);
         },
         'admin': async function (interaction) {
+            if (interaction._smsQuarantined || await rejectIfQuarantined(interaction.client, interaction)) return;
             const user = interaction.options.getMember('user');
             if (!user) return interaction.editReply({
                 content: localize('staff-management-system', 'err-no-mem')

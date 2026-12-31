@@ -1,6 +1,7 @@
 const {localize} = require('../../../src/functions/localize');
 const {MessageFlags} = require('discord.js');
 const {handleProfileView} = require('./staff-management');
+const {rejectIfQuarantined} = require('../core/antiRaid');
 
 module.exports.config = {
     name: 'View Staff Profile',
@@ -15,6 +16,7 @@ module.exports.config = {
  * so the rendered staff profile is identical for the targeted user.
  */
 module.exports.run = async function (interaction) {
+    if (await rejectIfQuarantined(interaction.client, interaction)) return;
     await interaction.deferReply({
         flags: MessageFlags.Ephemeral
     });

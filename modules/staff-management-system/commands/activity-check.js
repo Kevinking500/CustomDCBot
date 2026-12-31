@@ -5,8 +5,10 @@ const {
     handleActivityCheckView,
     handleActivityCheckEnd
 } = require('../core/activityChecks');
+const { rejectIfQuarantined } = require('../core/antiRaid');
 
 module.exports.beforeSubcommand = async function (interaction) {
+    if (await rejectIfQuarantined(interaction.client, interaction)) return;
     if (!interaction.replied && !interaction.deferred) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     }
@@ -14,13 +16,16 @@ module.exports.beforeSubcommand = async function (interaction) {
 
 module.exports.subcommands = {
     'start': async function (interaction) {
+        if (interaction._smsQuarantined) return;
         await handleActivityCheckStart(interaction.client, interaction);
     },
     'view': async function (interaction) {
+        if (interaction._smsQuarantined) return;
         const acId = interaction.options.getInteger('activity-check-id');
         await handleActivityCheckView(interaction.client, interaction, acId);
     },
     'end': async function (interaction) {
+        if (interaction._smsQuarantined) return;
         await handleActivityCheckEnd(interaction.client, interaction);
     }
 };

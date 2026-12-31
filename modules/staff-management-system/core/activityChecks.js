@@ -282,10 +282,20 @@ async function startActivityCheck(client, interactionOrChannel, isAutomated = fa
 
         await scheduleActivityCheckJobs(client, record);
     } catch (e) {
+        client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
+            context: 'starting activity check',
+            error: e.message
+        }));
         if (typeof record?.destroy === 'function') {
-            await record.destroy().catch(() => {});
+            await record.destroy().catch(err => client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
+                context: 'cleaning up failed activity check record',
+                error: err.message
+            })));
         } else if (record?.id && typeof ActivityCheck.destroy === 'function') {
-            await ActivityCheck.destroy({ where: { id: record.id } }).catch(() => {});
+            await ActivityCheck.destroy({ where: { id: record.id } }).catch(err => client.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
+                context: 'cleaning up failed activity check record',
+                error: err.message
+            })));
         }
         if (!isAutomated && interactionOrChannel.editReply) {
             await interactionOrChannel.editReply({
@@ -567,6 +577,15 @@ async function handleActivityCheckStart(client, interaction) {
     if (!canManageChecks(client, interaction.member)) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-no-perm') });
     }
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'ACTIVITY_CHECK_CONTROL',
+        summary: 'Started an activity check'
+    });
+    if (!arCheck.allowed) {
+        return interaction.editReply({ content: arCheck.message });
+    }
     return startActivityCheck(client, interaction, false);
 }
 
@@ -769,6 +788,16 @@ async function handleActivityCheckEnd(client, interaction) {
 
     if (!activeCheck) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-ac-noact') });
+    }
+
+    const { checkAndRecordAntiRaid } = require('./antiRaid');
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'ACTIVITY_CHECK_CONTROL',
+        summary: `Manually ended activity check #${activeCheck.id}`
+    });
+    if (!arCheck.allowed) {
+        return interaction.editReply({ content: arCheck.message });
     }
 
     await endActivityCheckProcess(client, activeCheck);

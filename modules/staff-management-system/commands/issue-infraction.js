@@ -4,6 +4,7 @@ const {
     isSupervisor,
     buildInfractionModal
 } = require('../context-actions');
+const { rejectIfQuarantined } = require('../core/antiRaid');
 
 module.exports.config = {
     name: 'Issue Infraction',
@@ -22,6 +23,7 @@ module.exports.config = {
  * showModal must be the first response, so we must NOT defer.
  */
 module.exports.run = async function (interaction) {
+    if (await rejectIfQuarantined(interaction.client, interaction)) return;
     if (!isSupervisor(interaction.client, interaction.member)) return interaction.reply({
         content: localize('staff-management-system', 'err-gen-no-perm'),
         flags: MessageFlags.Ephemeral
