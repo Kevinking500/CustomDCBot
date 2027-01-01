@@ -96,10 +96,16 @@ function makeInteraction(overrides = {}) {
             displayAvatarURL: () => 'https://cdn.example/m.png'
         },
         member: {
+            id: 'mod',
             permissions: {has: () => true},
-            roles: {cache: {some: () => true}}
+            roles: {
+                cache: {some: () => true},
+                highest: {position: 20}
+            }
         },
         guild: {
+            id: 'g1',
+            ownerId: 'owner',
             channels: {fetch: jest.fn().mockResolvedValue(null)},
             roles: {cache: {get: () => null}}
         },
@@ -253,12 +259,14 @@ describe('issueSuspension', () => {
 });
 
 describe('promoteUser', () => {
-    function newRole(position = 1) {
+    function newRole(position = 1, extra = {}) {
         return {
             id: 'role9',
             name: 'Senior',
             position,
-            toString: () => '<@&role9>'
+            managed: false,
+            toString: () => '<@&role9>',
+            ...extra
         };
     }
 
@@ -281,6 +289,50 @@ describe('promoteUser', () => {
         });
         await mgmt.promoteUser(client, interaction, targetMember('self'), newRole(), 'great');
         expect(interaction.editReply).toHaveBeenCalledWith(expect.objectContaining({content: expect.stringContaining('err-self-promo')}));
+    });
+
+    test('blocks when the promoter role is equal to or below the target role (unless server owner)', async () => {
+        const client = makeClient({}, {
+            promotions: {
+                enablePromotions: true,
+                autoAddRole: true
+            }
+        });
+        const target = targetMember();
+        const equalInt = makeInteraction();
+        equalInt.guild.members = {me: {roles: {highest: {position: 50}}}};
+        await mgmt.promoteUser(client, equalInt, target, newRole(20), 'escalation');
+        expect(target.roles.add).not.toHaveBeenCalled();
+        expect(equalInt.editReply).toHaveBeenCalledWith(expect.objectContaining({content: expect.stringContaining('err-promo-role-hier')}));
+
+        // Server owner is exempt from actor role hierarchy
+        const ownerInt = makeInteraction({
+            user: {id: 'owner', username: 'Owner', toString: () => '<@owner>', displayAvatarURL: () => 'x'},
+            member: {id: 'owner', permissions: {has: () => true}, roles: {cache: {some: () => true}, highest: {position: 1}}}
+        });
+        ownerInt.guild.members = {me: {roles: {highest: {position: 50}}}};
+        await mgmt.promoteUser(client, ownerInt, target, newRole(20), 'owner promo');
+        expect(target.roles.add).toHaveBeenCalled();
+    });
+
+    test('refuses managed and @everyone roles even for the server owner', async () => {
+        const client = makeClient({}, {
+            promotions: {
+                enablePromotions: true,
+                autoAddRole: true
+            }
+        });
+        const ownerInt = makeInteraction({
+            user: {id: 'owner', username: 'Owner', toString: () => '<@owner>', displayAvatarURL: () => 'x'},
+            member: {id: 'owner', permissions: {has: () => true}, roles: {cache: {some: () => true}, highest: {position: 50}}}
+        });
+        ownerInt.guild.members = {me: {roles: {highest: {position: 100}}}};
+
+        await mgmt.promoteUser(client, ownerInt, targetMember(), newRole(5, {managed: true}), 'bot role');
+        expect(ownerInt.editReply).toHaveBeenLastCalledWith(expect.objectContaining({content: expect.stringContaining('err-promo-managed-role')}));
+
+        await mgmt.promoteUser(client, ownerInt, targetMember(), newRole(0, {id: 'g1'}), 'everyone');
+        expect(ownerInt.editReply).toHaveBeenLastCalledWith(expect.objectContaining({content: expect.stringContaining('err-promo-managed-role')}));
     });
 
     test('blocks when the bot role is not high enough to grant the role', async () => {

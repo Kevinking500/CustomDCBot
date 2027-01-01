@@ -17,18 +17,18 @@ module.exports.run = async (client, member) => {
 
         for (const openShift of openShifts) {
             const now = new Date();
-            let effectiveStart = new Date(openShift.startTime);
+            const startMs = new Date(openShift.startTime).getTime();
+            let breakSeconds = Math.max(0, parseInt(openShift.totalBreakSeconds, 10) || 0);
 
             if (profile?.onBreak && profile.breakStartTime) {
-                const breakStartedAt = new Date(profile.breakStartTime);
-                if (!Number.isNaN(breakStartedAt.getTime()) && breakStartedAt <= now) {
-                    effectiveStart = new Date(
-                        effectiveStart.getTime() + (now.getTime() - breakStartedAt.getTime())
-                    );
+                const breakStartedMs = new Date(profile.breakStartTime).getTime();
+                if (!Number.isNaN(breakStartedMs) && breakStartedMs <= now.getTime()) {
+                    breakSeconds += Math.max(0, Math.floor((now.getTime() - breakStartedMs) / 1000));
                 }
             }
 
-            const duration = Math.max(0, Math.floor((now.getTime() - effectiveStart.getTime()) / 1000));
+            const wallSeconds = Number.isNaN(startMs) ? 0 : Math.max(0, Math.floor((now.getTime() - startMs) / 1000));
+            const duration = Math.max(0, wallSeconds - breakSeconds);
 
             await openShift.update({
                 endTime: now,

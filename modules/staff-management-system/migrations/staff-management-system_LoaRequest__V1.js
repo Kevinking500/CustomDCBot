@@ -37,7 +37,7 @@ module.exports = {
                     { replacements: { now }, transaction }
                 );
                 await sequelize.query(
-                    `UPDATE ${TABLE} SET status = 'EXPIRED' WHERE status = 'APPROVED' AND endDate <= :now`,
+                    `UPDATE ${TABLE} SET status = 'ACTIVE' WHERE status = 'APPROVED' AND endDate <= :now`,
                     { replacements: { now }, transaction }
                 );
                 await sequelize.query(

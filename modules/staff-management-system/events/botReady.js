@@ -56,17 +56,24 @@ module.exports.run = async (client) => {
 
             const now = new Date();
             for (const req of openRequests) {
-                if (new Date(req.endDate) <= now) {
-                    await expireStatusRequest(client, req);
-                } else if (req.status === 'SCHEDULED' && new Date(req.startDate) <= now) {
-                    await activateStatusRequest(client, req);
-                } else if (req.status === 'SCHEDULED') {
-                    scheduleStatusStart(client, req);
-                    scheduleStatusExpiry(client, req);
-                } else {
-                    if (req.status === 'APPROVED') await req.update({ status: 'ACTIVE' });
-                    scheduleStatusReminder(client, req);
-                    scheduleStatusExpiry(client, req);
+                try {
+                    if (new Date(req.endDate) <= now) {
+                        await expireStatusRequest(client, req);
+                    } else if (req.status === 'SCHEDULED' && new Date(req.startDate) <= now) {
+                        await activateStatusRequest(client, req);
+                    } else if (req.status === 'SCHEDULED') {
+                        scheduleStatusStart(client, req);
+                        scheduleStatusExpiry(client, req);
+                    } else {
+                        if (req.status === 'APPROVED') await req.update({ status: 'ACTIVE' });
+                        scheduleStatusReminder(client, req);
+                        scheduleStatusExpiry(client, req);
+                    }
+                } catch (e) {
+                    client.logger.error(localize('staff-management-system', 'log-loa-restore-fail', {
+                        id: req?.id ?? 'unknown',
+                        error: e.message
+                    }));
                 }
             }
         } catch (e) {

@@ -231,7 +231,10 @@ describe('endActivityCheckProcess', () => {
         client.guilds.cache.get = jest.fn().mockReturnValue(guild);
 
         await mgmt.endActivityCheckProcess(client, activeCheck);
-        expect(activeCheck.update).toHaveBeenCalledWith({status: 'ENDED'});
+        expect(client.models['staff-management-system'].ActivityCheck.update).toHaveBeenCalledWith(
+            {status: 'ENDED'},
+            {where: {id: 9, status: 'ACTIVE'}}
+        );
         expect(activeCheck.update).toHaveBeenCalledWith({
             expectedCount: 2,
             respondedCount: 1,
@@ -296,7 +299,10 @@ describe('endActivityCheckProcess', () => {
         const client = makeClient();
         client.guilds.cache.get = jest.fn().mockReturnValue(null);
         await mgmt.endActivityCheckProcess(client, activeCheck);
-        expect(activeCheck.update).toHaveBeenCalledWith({status: 'ENDED'});
+        expect(client.models['staff-management-system'].ActivityCheck.update).toHaveBeenCalledWith(
+            {status: 'ENDED'},
+            {where: {id: 1, status: 'ACTIVE'}}
+        );
     });
 });
 
@@ -683,7 +689,10 @@ describe('AC reworked features: ID param, message links, View Respondents button
         expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({
             content: 'staff-management-system.succ-ac-log'
         }));
-        expect(activeCheck.update).toHaveBeenCalledWith({status: 'ENDED'});
+        expect(client.models['staff-management-system'].ActivityCheck.update).toHaveBeenCalledWith(
+            {status: 'ENDED'},
+            {where: {id: 55, status: 'ACTIVE'}}
+        );
     });
 
     test('handleActivityCheckView reports err-ac-not-found for nonexistent AC ID', async () => {
@@ -737,7 +746,10 @@ describe('AC reworked features: ID param, message links, View Respondents button
             ActivityCheck: modelStub({findAll: jest.fn().mockResolvedValue([overdue])})
         });
         await mgmt.restoreActiveActivityChecks(client);
-        expect(overdue.update).toHaveBeenCalledWith({status: 'ENDED'});
+        expect(client.models['staff-management-system'].ActivityCheck.update).toHaveBeenCalledWith(
+            {status: 'ENDED'},
+            {where: {id: 88, status: 'ACTIVE'}}
+        );
     });
 });
 

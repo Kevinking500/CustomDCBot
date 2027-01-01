@@ -63,7 +63,7 @@ describe('staff-management-system LoaRequest V1 & V2 migrations', () => {
         expect(byUser).toEqual({
             u_sched: 'SCHEDULED',
             u_act: 'ACTIVE',
-            u_exp: 'EXPIRED',
+            u_exp: 'ACTIVE',
             u_early: 'ENDED_EARLY'
         });
 

@@ -47,10 +47,27 @@ function shouldRequireApproval(issuerMember, generalConfig, config) {
     return !canApprovePromotion(issuerMember, generalConfig, config);
 }
 
+// Refuses managed/@everyone roles and requires actor's highest role above newRole (server owner exempt)
+function checkPromotionActorRole(guild, actorMember, newRole) {
+    if (!newRole) return localize('staff-management-system', 'err-unknown-role');
+    if (newRole.managed || (guild?.id && newRole.id === guild.id)) {
+        return localize('staff-management-system', 'err-promo-managed-role');
+    }
+    const actorId = actorMember?.id || actorMember?.user?.id;
+    const isOwner = Boolean(guild?.ownerId && actorId === guild.ownerId);
+    if (!isOwner && (actorMember?.roles?.highest?.position ?? 0) <= newRole.position) {
+        return localize('staff-management-system', 'err-promo-role-hier');
+    }
+    return null;
+}
+
 async function finalizePromotion(client, guild, targetMember, newRole, issuerUser, record, channelOverride) {
     const config = getConfig(client, 'promotions');
 
     if (config.autoAddRole) {
+        if (newRole.managed || (guild?.id && newRole.id === guild.id)) {
+            return localize('staff-management-system', 'err-promo-managed-role');
+        }
         if ((guild.members.me?.roles?.highest?.position ?? 0) <= newRole.position) {
             return localize('staff-management-system', 'err-role-hier');
         }
@@ -132,6 +149,11 @@ async function promoteUser(client, interaction, targetMember, newRole, reason) {
         return interaction.editReply({
             content: localize('staff-management-system', 'err-self-promo')
         });
+    }
+
+    const actorRoleError = checkPromotionActorRole(interaction.guild, interaction.member, newRole);
+    if (actorRoleError) {
+        return interaction.editReply({ content: actorRoleError });
     }
 
     const finalReason = reason && reason.trim() !== ''
@@ -278,6 +300,12 @@ async function handlePromotionApproveButton(client, interaction, recordId) {
             flags: MessageFlags.Ephemeral
         });
     }
+    if (interaction.user.id === record.userId) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-promo-self-approve'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
 
     const targetMember = await fetchMember(interaction.guild, record.userId);
     if (!targetMember) {
@@ -292,6 +320,14 @@ async function handlePromotionApproveButton(client, interaction, recordId) {
     if (!newRole) {
         return interaction.reply({
             content: localize('staff-management-system', 'err-unknown-role'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const actorRoleError = checkPromotionActorRole(interaction.guild, interaction.member, newRole);
+    if (actorRoleError) {
+        return interaction.reply({
+            content: actorRoleError,
             flags: MessageFlags.Ephemeral
         });
     }
@@ -311,6 +347,24 @@ async function handlePromotionApproveButton(client, interaction, recordId) {
 
     await interaction.deferUpdate();
 
+    let claimedAtomically = false;
+    if (typeof Promotion.update === 'function') {
+        const res = await Promotion.update(
+            { status: 'APPROVED', approverId: interaction.user.id },
+            { where: { id: record.id, status: 'PENDING' } }
+        );
+        const affected = Array.isArray(res) ? res[0] : res;
+        if (affected === 0) {
+            return interaction.followUp({
+                content: localize('staff-management-system', 'err-promo-already-handled'),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        claimedAtomically = true;
+        record.status = 'APPROVED';
+        record.approverId = interaction.user.id;
+    }
+
     const issuerUser = await fetchUser(client, record.issuerId) || {
         id: record.issuerId,
         username: record.issuerId,
@@ -328,13 +382,23 @@ async function handlePromotionApproveButton(client, interaction, recordId) {
         null
     );
     if (finalizeError) {
+        if (claimedAtomically) {
+            await Promotion.update(
+                { status: 'PENDING', approverId: null },
+                { where: { id: record.id, status: 'APPROVED' } }
+            ).catch(() => {});
+            record.status = 'PENDING';
+            record.approverId = null;
+        }
         return interaction.followUp({
             content: finalizeError,
             flags: MessageFlags.Ephemeral
         });
     }
 
-    await record.update({ status: 'APPROVED', approverId: interaction.user.id });
+    if (!claimedAtomically) {
+        await record.update({ status: 'APPROVED', approverId: interaction.user.id });
+    }
 
     const embed = interaction.message?.embeds?.[0]
         ? EmbedBuilder.from(interaction.message.embeds[0])
@@ -436,7 +500,23 @@ async function handlePromotionDenySubmit(client, interaction, recordId) {
     }
 
     const denyReason = interaction.fields.getTextInputValue('reason')?.trim() || '';
-    await record.update({ status: 'DENIED', approverId: interaction.user.id });
+    if (typeof Promotion.update === 'function') {
+        const res = await Promotion.update(
+            { status: 'DENIED', approverId: interaction.user.id },
+            { where: { id: record.id, status: 'PENDING' } }
+        );
+        const affected = Array.isArray(res) ? res[0] : res;
+        if (affected === 0) {
+            return interaction.reply({
+                content: localize('staff-management-system', 'err-promo-already-handled'),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        record.status = 'DENIED';
+        record.approverId = interaction.user.id;
+    } else {
+        await record.update({ status: 'DENIED', approverId: interaction.user.id });
+    }
 
     client.logger?.info?.(localize('staff-management-system', 'log-promo-denied', {
         approver: interaction.user.tag || interaction.user.id,

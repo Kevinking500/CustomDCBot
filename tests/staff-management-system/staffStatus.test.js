@@ -53,7 +53,7 @@ function modelStub(methods = {}) {
     };
 }
 
-function makeClient(models = {}, statusConfig = {}, generalConfig = {}) {
+function makeClient(models = {}, statusConfig = {}, generalConfig = {staffRoles: ['staff'], supervisorRoles: ['sup']}) {
     return {
         guildID: 'g1',
         strings: {footer: 'f'},
@@ -195,7 +195,13 @@ describe('handleStatusRequest validation', () => {
                 id: 'u',
                 toString: () => '<@u>'
             },
-            member: {roles: {add: jest.fn().mockResolvedValue()}},
+            member: {
+                roles: {
+                    add: jest.fn().mockResolvedValue(),
+                    cache: {some: (fn) => fn({id: 'staff'})}
+                },
+                permissions: {has: () => false}
+            },
             guild: {channels: {fetch: jest.fn().mockResolvedValue(null)}},
             editReply: jest.fn().mockResolvedValue()
         };
@@ -334,6 +340,10 @@ describe('handleStatusView', () => {
             user: {
                 id: 'viewer',
                 username: 'Viewer'
+            },
+            member: {
+                roles: {cache: {some: (fn) => fn({id: 'sup'})}},
+                permissions: {has: () => false}
             },
             editReply: jest.fn().mockResolvedValue()
         };
@@ -683,7 +693,10 @@ describe('expiry reminders, live boards, approval timing & user view actions', (
         };
 
         await coreStatus.handleStatusApproveButton(client, interaction, '50');
-        expect(req.update).toHaveBeenCalledWith({status: 'SCHEDULED', approverId: 'sup1'});
+        expect(client.models['staff-management-system'].LoaRequest.update).toHaveBeenCalledWith(
+            {status: 'SCHEDULED', approverId: 'sup1'},
+            {where: {id: 50, status: 'PENDING'}}
+        );
         expect(req.endDate).toBe(futureEnd);
         expect(schedule.scheduleJob).toHaveBeenCalledWith('staff-mgmt-status-start-50', futureStart, expect.any(Function));
     });

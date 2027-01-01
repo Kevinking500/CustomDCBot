@@ -15,9 +15,9 @@
 
 const {buttonHandlers} = require('../../modules/staff-management-system/commands/duty');
 
-function makeClient(profile, {shiftConfig = {}} = {}) {
+function makeClient(profile, {shiftConfig = {}, generalConfig = {staffRoles: ['staff']}} = {}) {
     return {
-        configurations: {'staff-management-system': {shifts: shiftConfig}},
+        configurations: {'staff-management-system': {configuration: generalConfig, shifts: shiftConfig}},
         logger: {error: jest.fn()},
         models: {
             'staff-management-system': {
@@ -36,12 +36,16 @@ function makeClient(profile, {shiftConfig = {}} = {}) {
     };
 }
 
-function makeInteraction(customId, userId = 'owner') {
+function makeInteraction(customId, userId = 'owner', roleIds = ['staff']) {
     return {
         customId,
         user: {
             id: userId,
             toString: () => `<@${userId}>`
+        },
+        member: {
+            roles: {cache: {some: (fn) => roleIds.some(id => fn({id}))}},
+            permissions: {has: () => false}
         },
         guild: {members: {fetch: jest.fn().mockResolvedValue(null)}},
         editReply: jest.fn().mockResolvedValue(),

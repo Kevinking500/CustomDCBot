@@ -416,6 +416,66 @@ describe('Promotion approval system', () => {
         expect(edited.embeds[0].color).toBe(0xE74C3C);
         expect(client.logger.info).toHaveBeenCalledWith(expect.stringContaining('log-promo-denied'));
     });
+
+    test('approve button enforces approver role hierarchy (owner exempt) and rejects managed roles', async () => {
+        const client = makeClient({
+            promotions: { requirePromotionApproval: true, promotionApprovalTier: 'Management', autoAddRole: true }
+        });
+        await client.models['staff-management-system'].Promotion.create({
+            userId: 'target1',
+            issuerId: 'sup1',
+            newRole: 'r-high',
+            reason: 'Need higher',
+            status: 'PENDING'
+        });
+        const highRole = { id: 'r-high', name: 'Admin', position: 30, managed: false, toString: () => '<@&r-high>' };
+        const target = makeMember('target1', [{ id: 'r-staff', position: 5 }]);
+        const mgmt = makeMember('mgr1', [{ id: 'r-mgmt', position: 25 }]);
+        const owner = makeMember('owner1', [{ id: 'r-staff', position: 5 }], { isAdmin: true });
+        const guild = {
+            id: 'g1',
+            ownerId: 'owner1',
+            members: {
+                me: { roles: { highest: { position: 50 } } },
+                fetch: jest.fn(async (id) => (id === 'target1' ? target : null))
+            },
+            roles: {
+                cache: new Map([['r-high', highRole]]),
+                fetch: jest.fn(async () => highRole)
+            },
+            channels: { fetch: jest.fn(async () => null) }
+        };
+
+        const lowApprInt = makeInteraction(mgmt, guild);
+        await handlePromotionApproveButton(client, lowApprInt, 1);
+        expect(lowApprInt.reply).toHaveBeenCalledWith(expect.objectContaining({
+            content: 'staff-management-system.err-promo-role-hier'
+        }));
+        expect(target.roles.add).not.toHaveBeenCalled();
+
+        // Owner can approve despite lower role position
+        const ownerInt = makeInteraction(owner, guild, {
+            message: { embeds: [{ title: 'Promotion approval #1', description: 'desc' }] }
+        });
+        await handlePromotionApproveButton(client, ownerInt, 1);
+        expect(target.roles.add).toHaveBeenCalledWith(highRole);
+
+        // Managed role rejected on approval even for owner
+        await client.models['staff-management-system'].Promotion.create({
+            userId: 'target1',
+            issuerId: 'sup1',
+            newRole: 'r-managed',
+            reason: 'Bot role',
+            status: 'PENDING'
+        });
+        const managedRole = { id: 'r-managed', name: 'Managed', position: 1, managed: true, toString: () => '<@&r-managed>' };
+        guild.roles.cache.set('r-managed', managedRole);
+        const managedInt = makeInteraction(owner, guild);
+        await handlePromotionApproveButton(client, managedInt, 2);
+        expect(managedInt.reply).toHaveBeenCalledWith(expect.objectContaining({
+            content: 'staff-management-system.err-promo-managed-role'
+        }));
+    });
 });
 
 describe('Per-user data deletion cooldowns', () => {

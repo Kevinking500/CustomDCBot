@@ -301,7 +301,7 @@
       "humanName": "Automatically end activity check when everyone has responded",
       "description": "If enabled, the activity check ends automatically once all non-exempt required staff members have responded.",
       "type": "boolean",
-      "default": true
+      "default": false
     },
     {
       "name": "enableReminder",

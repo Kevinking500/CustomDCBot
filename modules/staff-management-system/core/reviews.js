@@ -765,12 +765,19 @@ async function generateReviewHistoryResponse(client, targetUser, page = 1) {
         .setThumbnail(targetUser.displayAvatarURL({ dynamic: true }))
     );
 
-    embed.addFields({name: localize('staff-management-system', 'label-hist'),
-        value: rows.length > 0
-            ? rows.map(r => `**#${r.id} • ${'⭐'.repeat(r.stars)}** ${localize('staff-management-system', 'label-by')} <@${r.authorId}>${r.messageUrl
+    const fieldValue = rows.length > 0
+        ? rows.map(r => {
+            const raw = String(r.comment || '');
+            const comment = raw.length > 90 ? `${raw.slice(0, 87)}...` : raw;
+            return `**#${r.id} • ${'⭐'.repeat(r.stars)}** ${localize('staff-management-system', 'label-by')} <@${r.authorId}>${r.messageUrl
                 ? ` • [Jump](${r.messageUrl})`
-                : ''}\n"${r.comment}"`).join('\n\n')
-            : localize('staff-management-system', 'p-no-hist') });
+                : ''}\n"${comment}"`;
+        }).join('\n\n')
+        : localize('staff-management-system', 'p-no-hist');
+    embed.addFields({
+        name: localize('staff-management-system', 'label-hist'),
+        value: fieldValue.length > 1024 ? `${fieldValue.slice(0, 1021)}...` : fieldValue
+    });
 
     const row = buildPaginationRow(
         `staff-mgmt_rev-page_${targetUser.id}_${page - 1}`,

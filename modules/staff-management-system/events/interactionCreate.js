@@ -34,6 +34,7 @@ const {
     generatePanelShifts,
     generatePanelDeletion,
     executeDataDeletion,
+    isUserSuspended,
     getDeletionCooldown,
     setDeletionCooldown,
     generatePanelSubpage
@@ -68,6 +69,8 @@ const {
 } = require('../core/activityChecks');
 const {
     rejectIfQuarantined,
+    isSelfVoidBlocked,
+    isExemptUser,
     checkAndRecordAntiRaid,
     handleAntiRaidAlertUnquarantineButton,
     handleAntiRaidAlertUnlockButton
@@ -178,6 +181,9 @@ module.exports.run = async (client, interaction) => {
                 'srv-recover', 'srv-recover-confirm'
             ].includes(dutyAction)) {
                 await interaction.deferUpdate();
+            }
+            if (['panel-on', 'panel-break', 'panel-off', 'panel-my'].includes(dutyAction)) {
+                await interaction.deferReply({ flags: MessageFlags.Ephemeral });
             }
 
             if (dutyAction === 'start')                   return await dutyHandlers.handleDutyStartButton(client, interaction);
@@ -315,6 +321,21 @@ module.exports.run = async (client, interaction) => {
                 return interaction.update(payload);
             }
 
+            if (['del_infractions', 'del_all'].includes(selection)) {
+                if (targetId === interaction.user.id && isSelfVoidBlocked(client) && !isExemptUser(client, interaction.guild, interaction.user.id)) {
+                    return interaction.reply({
+                        content: localize('staff-management-system', 'err-ar-self-del-inf'),
+                        flags: MessageFlags.Ephemeral
+                    });
+                }
+                if (await isUserSuspended(client, targetId)) {
+                    return interaction.reply({
+                        content: localize('staff-management-system', 'err-del-suspended'),
+                        flags: MessageFlags.Ephemeral
+                    });
+                }
+            }
+
             const activeCooldown = await getDeletionCooldown(client, targetId, selection);
             if (activeCooldown) {
                 return interaction.reply({
@@ -361,6 +382,19 @@ module.exports.run = async (client, interaction) => {
                 return interaction.editReply({
                     content: localize('staff-management-system', 'err-conf-fail')
                 });
+            }
+
+            if (['del_infractions', 'del_all'].includes(selection)) {
+                if (targetId === interaction.user.id && isSelfVoidBlocked(client) && !isExemptUser(client, interaction.guild, interaction.user.id)) {
+                    return interaction.editReply({
+                        content: localize('staff-management-system', 'err-ar-self-del-inf')
+                    });
+                }
+                if (await isUserSuspended(client, targetId)) {
+                    return interaction.editReply({
+                        content: localize('staff-management-system', 'err-del-suspended')
+                    });
+                }
             }
 
             const activeCooldown = await getDeletionCooldown(client, targetId, selection);
@@ -422,6 +456,20 @@ module.exports.run = async (client, interaction) => {
                     }
 
                     if (btnInt.customId.includes('confirm')) {
+                        if (targetId === btnInt.user.id && isSelfVoidBlocked(client) && !isExemptUser(client, btnInt.guild, btnInt.user.id)) {
+                            return btnInt.update({
+                                content: localize('staff-management-system', 'err-ar-self-del-inf'),
+                                embeds: [],
+                                components: []
+                            });
+                        }
+                        if (await isUserSuspended(client, targetId)) {
+                            return btnInt.update({
+                                content: localize('staff-management-system', 'err-del-suspended'),
+                                embeds: [],
+                                components: []
+                            });
+                        }
                         const btnCooldown = await getDeletionCooldown(client, targetId, 'del_all');
                         if (btnCooldown) {
                             return btnInt.update({

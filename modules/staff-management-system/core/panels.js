@@ -641,10 +641,22 @@ async function generatePanelDeletion(client, targetUser) {
     };
 }
 
+async function isUserSuspended(client, targetId) {
+    const StaffProfile = client.models?.['staff-management-system']?.['StaffProfile'];
+    if (!StaffProfile?.findByPk) return false;
+    const profile = await StaffProfile.findByPk(targetId);
+    return Boolean(profile?.isSuspended);
+}
+
 async function executeDataDeletion(client, targetId, dataType) {
     const models = client.models['staff-management-system'];
 
     if (['del_infractions', 'del_all'].includes(dataType)) {
+        if (await isUserSuspended(client, targetId)) {
+            const err = new Error('Cannot delete infractions or all data while user is suspended');
+            err.code = 'USER_SUSPENDED';
+            throw err;
+        }
         await models.Infraction.destroy({
             where: { userId: targetId }
         });
@@ -749,6 +761,7 @@ module.exports = {
     generatePanelShifts,
     generatePanelDeletion,
     executeDataDeletion,
+    isUserSuspended,
     getDeletionCooldown,
     setDeletionCooldown
 };

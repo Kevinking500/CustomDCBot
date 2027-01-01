@@ -409,7 +409,18 @@ async function restoreActiveActivityChecks(client) {
 
 async function endActivityCheckProcess(client, activeCheck) {
     cancelActivityCheckJobs(activeCheck.id);
-    await activeCheck.update({ status: 'ENDED' });
+    const ActivityCheck = client.models?.['staff-management-system']?.['ActivityCheck'];
+    if (typeof ActivityCheck?.update === 'function' && activeCheck.id !== undefined) {
+        const res = await ActivityCheck.update(
+            { status: 'ENDED' },
+            { where: { id: activeCheck.id, status: 'ACTIVE' } }
+        );
+        const affected = Array.isArray(res) ? res[0] : res;
+        if (affected === 0) return;
+        activeCheck.status = 'ENDED';
+    } else {
+        await activeCheck.update({ status: 'ENDED' });
+    }
     const guild = client.guilds.cache.get(client.guildID);
     if (!guild) return;
 

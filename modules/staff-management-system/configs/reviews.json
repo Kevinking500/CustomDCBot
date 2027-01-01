@@ -88,7 +88,7 @@
       "humanName": "Allow staff to say thanks",
       "description": "Shows a one-time 'Say thanks' button (inside the review thread when enabled, otherwise on the review message) that sends a DM to the reviewer.",
       "type": "boolean",
-      "default": true
+      "default": false
     },
     {
       "name": "sayThanksMessage",
@@ -154,7 +154,7 @@
       "humanName": "DM reviewed staff member",
       "description": "Send a DM notification to the staff member when they receive a review (they can opt out from the DM or their staff profile).",
       "type": "boolean",
-      "default": true
+      "default": false
     },
     {
       "name": "reviewDmMessage",

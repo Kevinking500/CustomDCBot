@@ -142,36 +142,69 @@ async function issueInfraction(client, interaction, targetMember, type, reason, 
     });
     if (!arCheck.allowed) return interaction.editReply({ content: arCheck.message });
 
-    let removedRoleCount = 0;
-    const preTasks = [];
+    let removedRoleIds = [];
     if (isAutoTermination) {
         const basePosition = getTerminationBasePosition(interaction.guild, generalConfig, config);
         if (basePosition !== null) {
-            const rolesToRemove = targetMember.roles.cache
-                .filter(r => r.position >= basePosition && r.id !== interaction.guild.id && !r.managed)
-                .map(r => r.id);
+            const candidateRoles = targetMember.roles.cache
+                .filter(r => r.position >= basePosition && r.id !== interaction.guild.id && !r.managed);
+            const botHighestPos = interaction.guild.members?.me?.roles?.highest?.position;
+            if (typeof botHighestPos === 'number') {
+                const blockedRoles = candidateRoles.filter(r => r.position >= botHighestPos);
+                const blockedArr = typeof blockedRoles.values === 'function' ? Array.from(blockedRoles.values()) : Object.values(blockedRoles);
+                if (blockedArr.length > 0) {
+                    return interaction.editReply({
+                        content: localize('staff-management-system', 'err-term-role-hier', {
+                            roles: blockedArr.map(r => r.name || `<@&${r.id}>`).join(', ')
+                        })
+                    });
+                }
+            }
+            const rolesToRemove = candidateRoles.map(r => r.id);
             if (rolesToRemove.length > 0) {
-                preTasks.push(
-                    targetMember.roles.remove(rolesToRemove)
-                        .then(() => { removedRoleCount = rolesToRemove.length; })
-                        .catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-term-roles-remove-fail', {
-                            user: targetMember.user.tag,
+                try {
+                    await targetMember.roles.remove(rolesToRemove);
+                    removedRoleIds = rolesToRemove;
+                } catch (e) {
+                    client.logger?.warn?.(localize('staff-management-system', 'log-term-roles-remove-fail', {
+                        user: targetMember.user.tag,
+                        error: e.message
+                    }));
+                    return interaction.editReply({
+                        content: localize('staff-management-system', 'err-term-roles-remove', {
                             error: e.message
-                        })))
-                );
+                        })
+                    });
+                }
             }
         }
     }
 
-    const recordPromise = client.models['staff-management-system']['Infraction'].create({
+    const removedRoleCount = removedRoleIds.length;
+    const record = await client.models['staff-management-system']['Infraction'].create({
         userId: targetMember.id,
         issuerId: interaction.user.id,
         type, reason, expiresAt,
         active: true
     });
-    const [record] = await Promise.all([recordPromise, ...preTasks]);
 
     if (isAutoTermination) {
+        if (removedRoleIds.length > 0) {
+            const DutyMeta = client.models['staff-management-system']['DutyMeta'];
+            if (DutyMeta?.upsert) {
+                await DutyMeta.upsert({
+                    key: `term_roles:${record.caseId}`,
+                    value: JSON.stringify({
+                        userId: targetMember.id,
+                        roleIds: removedRoleIds,
+                        removedAt: Date.now()
+                    })
+                }).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-term-roles-save-fail', {
+                    caseId: record.caseId,
+                    error: e.message
+                })));
+            }
+        }
         client.logger?.info?.(localize('staff-management-system', 'log-auto-term', {
             issuer: interaction.user.tag || interaction.user.id,
             count: removedRoleCount,
@@ -232,6 +265,12 @@ async function issueSuspension(client, interaction, targetMember, durationInput,
 
     const durationDays = parseDurationToDays(durationInput);
     if (!durationDays) return interaction.editReply({ content: localize('staff-management-system', 'err-inv-dur') });
+
+    const StaffProfile = client.models['staff-management-system']['StaffProfile'];
+    const existingProfile = StaffProfile?.findByPk ? await StaffProfile.findByPk(targetMember.id) : null;
+    if (existingProfile?.isSuspended) {
+        return interaction.editReply({ content: localize('staff-management-system', 'err-susp-already') });
+    }
 
     const expiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000);
     const durationString = `${durationDays} ${localize('staff-management-system', 'label-days')}`;

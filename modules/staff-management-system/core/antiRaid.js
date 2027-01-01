@@ -326,12 +326,33 @@ async function listActiveStates(client) {
     return { quarantines, userLocks, serverLocks };
 }
 
+async function hasActiveUserLock(client, userId) {
+    if (!userId) return false;
+    const DutyMeta = getDutyMeta(client);
+    if (!DutyMeta?.findAll) return false;
+    const prefix = `${P_ULOCK}${userId}:`;
+    const rows = await DutyMeta.findAll();
+    const nowMs = Date.now();
+    for (const row of rows) {
+        const key = row?.key || '';
+        if (!key.startsWith(prefix)) continue;
+        const entry = parseJsonSafe(row.value);
+        if (!entry || isExpired(entry, nowMs)) {
+            await deleteMetaKey(client, key).catch(() => {});
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 async function canManageAntiRaid(client, guild, member) {
     if (!member) return false;
     if (guild?.ownerId && member.id === guild.ownerId) return true;
     const arCfg = getAntiRaidConfig(client);
     if (Array.isArray(arCfg.exemptUsers) && arCfg.exemptUsers.includes(member.id)) return true;
     if (await getActiveQuarantine(client, member.id)) return false;
+    if (await hasActiveUserLock(client, member.id)) return false;
 
     const perm = arCfg.unquarantinePermission || 'Administrator';
     if (perm === 'OwnerOnly') return false;
@@ -1022,6 +1043,9 @@ async function handleAntiRaidUnlock(client, interaction, action, targetUser = nu
     if (!await canManageAntiRaid(client, interaction.guild, interaction.member)) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-gen-no-perm') });
     }
+    if (targetUser?.id === interaction.user.id && !isExemptUser(client, interaction.guild, interaction.user.id)) {
+        return interaction.editReply({ content: localize('staff-management-system', 'err-ar-self-unlock') });
+    }
     const scope = targetUser ? 'USER' : 'SERVER';
     const alertRefs = await collectAlertRefsForLock(client, scope, targetUser?.id || null, action);
     await clearActionLock(client, scope, targetUser?.id || null, action);
@@ -1079,6 +1103,9 @@ async function handleAntiRaidAlertUnlockButton(client, interaction, encodedActio
     const action = decodeActionId(encodedAction);
     const resolvedScope = scope === 'BOTH' ? 'BOTH' : (scope === 'SERVER' ? 'SERVER' : 'USER');
     const resolvedTargetId = targetUserId && targetUserId !== '0' ? targetUserId : null;
+    if (resolvedTargetId === interaction.user.id && resolvedScope !== 'SERVER' && !isExemptUser(client, interaction.guild, interaction.user.id)) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-ar-self-unlock'), flags: MessageFlags.Ephemeral });
+    }
     const alertRefs = await collectAlertRefsForLock(client, resolvedScope, resolvedTargetId, action);
     await clearActionLock(client, resolvedScope, resolvedTargetId, action);
     client.logger?.info?.(localize('staff-management-system', 'log-ar-unlocked', {
