@@ -16,9 +16,7 @@ const {
     buildPaginationRow,
     fetchMember,
     fetchChannel,
-    prepareEmbedTemplate,
-    logWarn,
-    logError
+    prepareEmbedTemplate
 } = require('./localHelpers');
 const {
     isHierarchySafeguardEnabled,
@@ -75,7 +73,10 @@ async function sendCaseLogAndDm(client, guild, { config, record, channelTemplate
                 msgOpts.embeds[0] = parsedEmbed.toJSON();
             }
             const sentMsg = await channel.send(msgOpts).catch(e => {
-                logError(client, `sending ${context} log message`, e);
+                client.logger?.error?.(localize('staff-management-system', 'log-inf-log-fail', {
+                    context,
+                    error: e.message
+                }));
                 return null;
             });
             if (sentMsg) await record.update({ messageUrl: sentMsg.url });
@@ -153,7 +154,10 @@ async function issueInfraction(client, interaction, targetMember, type, reason, 
                 preTasks.push(
                     targetMember.roles.remove(rolesToRemove)
                         .then(() => { removedRoleCount = rolesToRemove.length; })
-                        .catch(e => logWarn(client, `removing terminated roles for ${targetMember.user.tag}`, e))
+                        .catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-term-roles-remove-fail', {
+                            user: targetMember.user.tag,
+                            error: e.message
+                        })))
                 );
             }
         }
@@ -251,11 +255,17 @@ async function issueSuspension(client, interaction, targetMember, durationInput,
     const roleTask = (async () => {
         if (rolesToRemove.length) {
             await targetMember.roles.remove(rolesToRemove)
-                .catch(e => logWarn(client, `removing suspended roles for ${targetMember.user.tag}`, e));
+                .catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-susp-roles-remove-fail', {
+                    user: targetMember.user.tag,
+                    error: e.message
+                })));
         }
         if (config.suspensionRole) {
             await targetMember.roles.add(config.suspensionRole)
-                .catch(e => logWarn(client, `adding suspension role for ${targetMember.user.tag}`, e));
+                .catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-susp-role-add-fail', {
+                    user: targetMember.user.tag,
+                    error: e.message
+                })));
         }
     })();
 

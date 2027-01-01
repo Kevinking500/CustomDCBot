@@ -348,20 +348,6 @@ async function getAdminMembers(guild) {
     return getCachedAdminMembers(guild);
 }
 
-function logWarn(client, context, err) {
-    client?.logger?.warn?.(localize('staff-management-system', 'log-warn-generic', {
-        context,
-        error: err?.message || String(err)
-    }));
-}
-
-function logError(client, context, err) {
-    client?.logger?.error?.(localize('staff-management-system', 'log-warn-generic', {
-        context,
-        error: err?.message || String(err)
-    }));
-}
-
 function prepareEmbedTemplate(template) {
     if (!template) return template;
     let parsed = template;
@@ -408,8 +394,6 @@ module.exports = {
     getCachedAdminMembers,
     fetchFreshAdminMembers,
     getAdminMembers,
-    logWarn,
-    logError,
     prepareEmbedTemplate,
     getConfirmModalStrings
 };

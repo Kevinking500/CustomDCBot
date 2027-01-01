@@ -568,7 +568,7 @@ async function generatePanelShifts(client, targetUser) {
         }));
 
     } catch (e) {
-        client.logger.error(`[Staff Management] User panel error: ${e.stack}`);
+        client.logger.error(localize('staff-management-system', 'log-panel-error', { error: e.stack || e.message }));
         embed.setDescription(localize('staff-management-system', 'err-shift-data-unavailable', { error: e.message }));
     }
 

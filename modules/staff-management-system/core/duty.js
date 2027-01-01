@@ -37,8 +37,6 @@ const {
     fetchMember,
     fetchChannel,
     fetchUser,
-    logWarn,
-    logError,
     prepareEmbedTemplate,
     getConfirmModalStrings
 } = require('./localHelpers');
@@ -223,7 +221,10 @@ function scheduleLiveBoardUpdate(client, boardType) {
             if (boardType === 'DUTY_LEADERBOARD') await updateLiveLeaderboard(client);
             else if (boardType === 'DUTY_PANEL') await updateLiveDutyPanel(client);
         } catch (e) {
-            client.logger?.error?.(`[Staff Management] Failed to update ${boardType}: ${e.message}`);
+            client.logger?.error?.(localize('staff-management-system', 'log-duty-board-update-fail', {
+                board: boardType,
+                error: e.message
+            }));
         }
     }, BOARD_DEBOUNCE_MS);
     if (typeof timer.unref === 'function') timer.unref();
@@ -1863,7 +1864,7 @@ function scheduleShiftTimers(client, shift, anchorTime = null) {
 
     if (autoEndAt.getTime() <= nowMs) {
         handleAutoEndShift(client, shift.id).catch(e => {
-            client.logger?.error?.(`[Staff Management] Failed to auto-end shift ${shift.id}: ${e.message}`);
+            client.logger?.error?.(localize('staff-management-system', 'log-duty-autoend-fail', { id: shift.id, error: e.message }));
         });
         return;
     }
@@ -1872,20 +1873,22 @@ function scheduleShiftTimers(client, shift, anchorTime = null) {
         try {
             await handleAutoEndShift(client, shift.id);
         } catch (e) {
-            client.logger?.error?.(`[Staff Management] Failed to auto-end shift ${shift.id}: ${e.message}`);
+            client.logger?.error?.(localize('staff-management-system', 'log-duty-autoend-fail', { id: shift.id, error: e.message }));
         }
     });
 
     if (!shift.autoEndCheckSent) {
         const checkInAt = new Date(autoEndAt.getTime() - 15 * 60 * 1000);
         if (checkInAt.getTime() <= nowMs) {
-            sendAutoEndCheckinDm(client, shift, autoEndAt).catch(e => logError(client, `auto-end check-in DM for shift ${shift.id}`, e));
+            sendAutoEndCheckinDm(client, shift, autoEndAt).catch(e => {
+                client.logger?.error?.(localize('staff-management-system', 'log-duty-checkin-fail', { id: shift.id, error: e.message }));
+            });
         } else {
             schedule.scheduleJob(getShiftJobName('checkin', shift.id), checkInAt, async () => {
                 try {
                     await sendAutoEndCheckinDm(client, shift, autoEndAt);
                 } catch (e) {
-                    logError(client, `auto-end check-in DM for shift ${shift.id}`, e);
+                    client.logger?.error?.(localize('staff-management-system', 'log-duty-checkin-fail', { id: shift.id, error: e.message }));
                 }
             });
         }
@@ -1966,7 +1969,9 @@ function scheduleBreakTimers(client, shift, breakStartTime) {
     const nowMs = Date.now();
 
     if (endBreakAt.getTime() <= nowMs) {
-        handleBreakLimitReached(client, shift.id).catch(e => logError(client, `break limit handling for shift ${shift.id}`, e));
+        handleBreakLimitReached(client, shift.id).catch(e => {
+            client.logger?.error?.(localize('staff-management-system', 'log-duty-brk-limit-fail', { id: shift.id, error: e.message }));
+        });
         return;
     }
 
@@ -1974,7 +1979,7 @@ function scheduleBreakTimers(client, shift, breakStartTime) {
         try {
             await handleBreakLimitReached(client, shift.id);
         } catch (e) {
-            logError(client, `break limit handling for shift ${shift.id}`, e);
+            client.logger?.error?.(localize('staff-management-system', 'log-duty-brk-limit-fail', { id: shift.id, error: e.message }));
         }
     });
 
@@ -2006,7 +2011,7 @@ function scheduleBreakTimers(client, shift, breakStartTime) {
                         error: e.message
                     })));
                 } catch (e) {
-                    logWarn(client, `break warning DM for shift ${shift.id}`, e);
+                    client.logger?.warn?.(localize('staff-management-system', 'log-duty-brk-warn-fail', { id: shift.id, error: e.message }));
                 }
             });
         }
@@ -2568,10 +2573,10 @@ async function initDutyLiveBoards(client) {
         updateLiveDutyPanel(client)
     ]);
     if (lbRes.status === 'rejected') {
-        client.logger?.error?.(`[Staff Management] Failed to update live leaderboard: ${lbRes.reason?.message || lbRes.reason}`);
+        client.logger?.error?.(localize('staff-management-system', 'log-duty-lb-update-fail', { error: lbRes.reason?.message || lbRes.reason }));
     }
     if (panelRes.status === 'rejected') {
-        client.logger?.error?.(`[Staff Management] Failed to update live duty panel: ${panelRes.reason?.message || panelRes.reason}`);
+        client.logger?.error?.(localize('staff-management-system', 'log-duty-panel-update-fail', { error: panelRes.reason?.message || panelRes.reason }));
     }
 
     const existing = schedule.scheduledJobs[DUTY_PANEL_CRON_JOB];
@@ -2582,7 +2587,7 @@ async function initDutyLiveBoards(client) {
         try {
             await updateLiveDutyPanel(client);
         } catch (e) {
-            client.logger?.error?.(`[Staff Management] Scheduled live duty panel refresh failed: ${e.message}`);
+            client.logger?.error?.(localize('staff-management-system', 'log-duty-panel-cron-fail', { error: e.message }));
         }
     });
 }

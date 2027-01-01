@@ -25,8 +25,7 @@ const {
     chunkFieldLines,
     buildMentionFields,
     fetchChannel,
-    fetchUser,
-    logError
+    fetchUser
 } = require('./localHelpers');
 const { checkAndRecordAntiRaid } = require('./antiRaid');
 
@@ -282,11 +281,11 @@ async function startActivityCheck(client, interactionOrChannel, isAutomated = fa
 
         await scheduleActivityCheckJobs(client, record);
     } catch (e) {
-        logError(client, 'starting activity check', e);
+        client.logger?.error?.(localize('staff-management-system', 'log-ac-start-fail', { error: e.message }));
         if (typeof record?.destroy === 'function') {
-            await record.destroy().catch(err => logError(client, 'cleaning up failed activity check record', err));
+            await record.destroy().catch(err => client.logger?.error?.(localize('staff-management-system', 'log-ac-cleanup-fail', { error: err.message })));
         } else if (record?.id && typeof ActivityCheck.destroy === 'function') {
-            await ActivityCheck.destroy({ where: { id: record.id } }).catch(err => logError(client, 'cleaning up failed activity check record', err));
+            await ActivityCheck.destroy({ where: { id: record.id } }).catch(err => client.logger?.error?.(localize('staff-management-system', 'log-ac-cleanup-fail', { error: err.message })));
         }
         if (!isAutomated && interactionOrChannel.editReply) {
             await interactionOrChannel.editReply({
@@ -548,7 +547,7 @@ function initActivityCheckAutomation(client) {
 
         const channel = client.guilds.cache.get(client.guildID)?.channels.cache.get(getSafeChannelId(config.sendingChannel));
         if (channel) {
-            client.logger.info('[Activity Checks] Starting automated check.');
+            client.logger.info(localize('staff-management-system', 'log-ac-auto-start'));
             await startActivityCheck(client, channel, true);
         }
     });

@@ -21,9 +21,7 @@ const {
     chunkFieldLines,
     fetchChannel,
     getCachedAdminMembers,
-    fetchFreshAdminMembers,
-    logWarn,
-    logError
+    fetchFreshAdminMembers
 } = require('./localHelpers');
 
 const ALL_ACTIONS = 'ALL_SENSITIVE_ACTIONS';
@@ -379,7 +377,7 @@ async function pruneOldEvents(client, force = false) {
     );
     const cutoff = new Date(now - Math.max(retentionHours, maxRuleHours + 1) * 3600 * 1000);
     await EventModel.destroy({ where: { createdAt: { [Op.lt]: cutoff } } })
-        .catch(e => logWarn(client, 'pruning old anti-raid events', e));
+        .catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-ar-prune-fail', { error: e.message })));
 }
 
 async function recordEvent(client, { actorId, action, targetId = null, channelId = null, summary = '', blocked = false, createdAt = new Date() }) {
@@ -396,7 +394,7 @@ async function recordEvent(client, { actorId, action, targetId = null, channelId
             createdAt
         });
     } catch (e) {
-        logWarn(client, 'recording anti-raid event', e);
+        client.logger?.warn?.(localize('staff-management-system', 'log-ar-record-fail', { error: e.message }));
         return null;
     }
 }
@@ -516,7 +514,10 @@ async function sendForensicAlert(client, guild, { actorId, actorTag, action, cha
     const channelIdTarget = getSafeChannelId(arCfg.alertChannel) || getSafeChannelId(generalConfig.generalLogChannel);
     const channel = await fetchChannel(guild, channelIdTarget);
     const sentMsg = channel?.send
-        ? await channel.send(payload).catch(e => { logError(client, 'sending anti-raid alert embed', e); return null; })
+        ? await channel.send(payload).catch(e => {
+            client.logger?.error?.(localize('staff-management-system', 'log-ar-alert-send-fail', { error: e.message }));
+            return null;
+        })
         : null;
     const sentUrl = sentMsg?.url || null;
 
@@ -540,14 +541,17 @@ async function sendForensicAlert(client, guild, { actorId, actorTag, action, cha
                     const dmMsg = await admin.user.send(dmPayload);
                     if (dmMsg && typeof dmMsg.delete === 'function') sentDms.set(admin.user.id, dmMsg);
                 } catch (e) {
-                    logWarn(client, `DMing admin ${admin.user.tag || admin.user.id} for anti-raid alert`, e);
+                    client.logger?.warn?.(localize('staff-management-system', 'log-ar-dm-fail', {
+                        user: admin.user.tag || admin.user.id,
+                        error: e.message
+                    }));
                 }
             }));
         }
 
         if (typeof guild.members.fetch === 'function') {
             reconcileAdminDms(client, guild, { actorId, cachedIds, sentDms, dmPayload })
-                .catch(e => logWarn(client, 'reconciling anti-raid admin DMs', e));
+                .catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-ar-reconcile-fail', { error: e.message })));
         }
     }
 
@@ -566,13 +570,12 @@ async function reconcileAdminDms(client, guild, { actorId, cachedIds, sentDms, d
 
     const tasks = [
         ...missingAdmins.map(admin =>
-            admin.user.send(dmPayload).catch(e => logWarn(client, `DMing missed admin ${admin.user.tag || admin.user.id} for anti-raid alert`, e))
+            admin.user.send(dmPayload).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-ar-dm-fail', {
+                user: admin.user.tag || admin.user.id,
+                error: e.message
+            })))
         ),
-        ...revokedDms.map(([uid, dmMsg]) =>
-            dmMsg.delete().catch(e => {
-                if (e?.code !== 10008) logWarn(client, `deleting stale anti-raid DM for former admin ${uid}`, e);
-            })
-        )
+        ...revokedDms.map(([, dmMsg]) => dmMsg.delete().catch(() => {}))
     ];
 
     if (tasks.length > 0) await Promise.allSettled(tasks);
@@ -914,28 +917,32 @@ async function syncAlertMessages(client, guild, alertRefs, resolutionLine, exclu
     await Promise.allSettled(uniqueRefs.map(async (ref) => {
         try {
             const channel = await fetchChannel(guildObj, ref.channelId);
-            if (!channel) {
-                logWarn(client, `fetching anti-raid alert channel ${ref.channelId}`, 'channel not found');
-                return;
-            }
+            if (!channel) return;
             let msg = channel.messages?.cache?.get?.(ref.messageId) || null;
             if (!msg && channel.messages?.fetch) {
                 msg = await channel.messages.fetch(ref.messageId).catch(e => {
-                    logWarn(client, `fetching anti-raid alert message ${ref.messageId}`, e);
+                    if (e?.code !== 10008) {
+                        client.logger?.warn?.(localize('staff-management-system', 'log-ar-sync-fail', {
+                            messageId: ref.messageId,
+                            error: e.message
+                        }));
+                    }
                     return null;
                 });
             }
-            if (!msg?.edit) {
-                logWarn(client, `syncing anti-raid alert message ${ref.messageId}`, 'message could not be loaded');
-                return;
-            }
+            if (!msg?.edit) return;
             const remaining = await computeRemainingAlertButtons(client, msg, activeStates);
             const embed = msg.embeds?.[0] ? EmbedBuilder.from(msg.embeds[0]) : applyFooter(client, new EmbedBuilder());
             if (remaining.length === 0) embed.setColor('Green');
             embed.addFields({ name: localize('staff-management-system', 'ar-field-resolved'), value: resolutionLine, inline: false });
             await msg.edit({ embeds: [embed.toJSON()], components: remaining });
         } catch (e) {
-            logWarn(client, `updating anti-raid alert message ${ref.messageId}`, e);
+            if (e?.code !== 10008) {
+                client.logger?.warn?.(localize('staff-management-system', 'log-ar-sync-fail', {
+                    messageId: ref.messageId,
+                    error: e.message
+                }));
+            }
         }
     }));
 }

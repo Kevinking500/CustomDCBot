@@ -26,8 +26,6 @@ const {
     fetchMember,
     fetchChannel,
     fetchUser,
-    logWarn,
-    logError,
     prepareEmbedTemplate
 } = require('./localHelpers');
 const { checkAndRecordAntiRaid } = require('./antiRaid');
@@ -161,7 +159,7 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
         }
 
         const sentMessage = await channel.send(msgOpts).catch(e => {
-            logError(client, 'sending review log message', e);
+            client.logger?.error?.(localize('staff-management-system', 'log-rev-send-fail', { error: e.message }));
             return null;
         });
         if (!sentMessage) return;
@@ -181,10 +179,7 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
             const thread = await sentMessage.startThread({
                 name: threadName || `Review #${reviewId}`,
                 autoArchiveDuration: 1440
-            }).catch(e => {
-                logWarn(client, `creating review thread for review #${reviewId}`, e);
-                return null;
-            });
+            }).catch(() => null);
 
             if (thread) {
                 threadCreated = true;
@@ -195,10 +190,7 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
                             staff: targetUser.toString()
                         }),
                         components: [buildSayThanksRow(reviewId)]
-                    }).catch(e => {
-                        logWarn(client, `sending Say thanks button in thread for review #${reviewId}`, e);
-                        return null;
-                    });
+                    }).catch(() => null);
                     if (thanksMsg?.id) updates.thanksMessageId = thanksMsg.id;
                 }
             }
@@ -208,7 +200,7 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
         if (allowThanks && config.createReviewThread && !threadCreated && reviewId !== '' && typeof sentMessage.edit === 'function') {
             await sentMessage.edit({
                 components: [...(sentMessage.components || []), buildSayThanksRow(reviewId)]
-            }).catch(e => logWarn(client, `attaching fallback Say thanks button for review #${reviewId}`, e));
+            }).catch(() => {});
         }
 
         await review.update(updates);
@@ -224,7 +216,7 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
         if (dmOpts.content?.trim() === '') delete dmOpts.content;
         applyRatingColor(dmOpts, stars);
         dmOpts.components = [buildReviewDmOptOutRow(targetUser.id)];
-        await targetUser.send(dmOpts).catch(e => logWarn(client, `sending review notification DM to ${targetUser.tag || targetUser.id}`, e));
+        await targetUser.send(dmOpts).catch(() => {});
     };
 
     await Promise.all([postReviewTask(), dmTask()]);
@@ -394,7 +386,6 @@ async function handleReviewThanksSubmit(client, interaction, reviewIdRaw) {
     try {
         await authorUser.send(dmOpts);
     } catch (e) {
-        logWarn(client, `sending Say thanks DM to ${authorUser.tag || authorUser.id}`, e);
         return interaction.reply({
             content: formatFriendlyDiscordError(e),
             flags: MessageFlags.Ephemeral
@@ -522,9 +513,7 @@ async function deleteReview(client, interaction, reviewId, reason = null) {
         cleanupTasks.push((async () => {
             const thread = await fetchChannel(interaction.guild, review.threadId);
             if (thread && typeof thread.delete === 'function') {
-                await thread.delete(`Review #${review.id} deleted by ${interaction.user.tag}`).catch(e => {
-                    logWarn(client, `deleting review thread #${review.id}`, e);
-                });
+                await thread.delete(`Review #${review.id} deleted by ${interaction.user.tag}`).catch(() => {});
             }
         })());
     }
@@ -535,7 +524,7 @@ async function deleteReview(client, interaction, reviewId, reason = null) {
             if (channel?.messages?.fetch) {
                 const msg = await channel.messages.fetch(loc.messageId).catch(() => null);
                 if (msg && typeof msg.delete === 'function') {
-                    await msg.delete().catch(e => logWarn(client, `deleting review message #${review.id}`, e));
+                    await msg.delete().catch(() => {});
                 }
             }
         })());

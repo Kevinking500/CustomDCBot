@@ -23,7 +23,7 @@ const {
     runStartupSelfCheck,
     isFeatureDisabled
 } = require('../core/healthCheck');
-const { fetchMember, logWarn } = require('../core/localHelpers');
+const { fetchMember } = require('../core/localHelpers');
 const suspension_check_job = 'staff-management-checks';
 
 registerProtectedMessageProvider(async (client) => {
@@ -165,24 +165,29 @@ async function checkExpiredSuspensions(client, guild) {
                     const parsed = JSON.parse(profile.suspendedRoles);
                     if (Array.isArray(parsed)) rolesToRestore = parsed;
                 } catch (e) {
-                    client.logger.warn(
-                        `[Staff Management] Failed to parse suspendedRoles for ${susp.userId}: ${e.message}`
-                    );
+                    client.logger.warn(localize('staff-management-system', 'log-susp-roles-parse-fail', {
+                        user: susp.userId,
+                        error: e.message
+                    }));
                 }
             }
             
             if (member) {
                 if (rolesToRestore.length > 0) {
                     await member.roles.add(rolesToRestore).catch(e => {
-                        client.logger.warn(
-                            `Failed to restore roles for ${member.user.tag}: ${e.message}`
-                        );
+                        client.logger.warn(localize('staff-management-system', 'log-susp-roles-restore-fail', {
+                            user: member.user.tag,
+                            error: e.message
+                        }));
                     });
                 }
 
                 if (config.suspensionRole) {
                     await member.roles.remove(config.suspensionRole).catch(e => {
-                        logWarn(client, `removing suspension role for ${member.user.tag}`, e);
+                        client.logger.warn(localize('staff-management-system', 'log-susp-role-remove-fail', {
+                            user: member.user.tag,
+                            error: e.message
+                        }));
                     });
                 }
             }
