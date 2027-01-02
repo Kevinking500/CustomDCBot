@@ -401,12 +401,13 @@ describe('PR #210 Staff status fixes', () => {
             message: { id: 'ext-msg-1', embeds: [{ title: 'Ext', fields: [] }] },
             deferUpdate: jest.fn().mockResolvedValue(),
             editReply: jest.fn().mockResolvedValue(),
+            followUp: jest.fn().mockResolvedValue(),
             reply: jest.fn().mockResolvedValue()
         };
         await staffStatus.handleExtensionApprove(client, extInt);
         await staffStatus.handleExtensionApprove(client, extInt);
         expect(activeReq.update).toHaveBeenCalledTimes(1);
-        expect(extInt.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('err-ext-already-handled') }));
+        expect(extInt.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('err-ext-already-handled') }));
     });
 });
 

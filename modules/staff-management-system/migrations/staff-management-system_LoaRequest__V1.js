@@ -2,6 +2,19 @@ const { DataTypes } = require('sequelize');
 
 const TABLE = 'staff_management_loa_requests';
 
+function isMissingTableError(err) {
+    return /no such table|doesn't exist|does not exist/i.test(String(err?.message || err));
+}
+
+async function describeIfExists(queryInterface) {
+    try {
+        return await queryInterface.describeTable(TABLE);
+    } catch (err) {
+        if (isMissingTableError(err)) return {};
+        throw err;
+    }
+}
+
 module.exports = {
     tables: [TABLE],
     up: async ({
@@ -11,7 +24,7 @@ module.exports = {
         }
     }) => {
         await sequelize.transaction(async (transaction) => {
-            const description = await queryInterface.describeTable(TABLE).catch(() => ({}));
+            const description = await describeIfExists(queryInterface);
             if (!description.note) {
                 await queryInterface.addColumn(TABLE, 'note', {
                     type: DataTypes.TEXT,
@@ -25,7 +38,7 @@ module.exports = {
                 }, { transaction });
             }
 
-            // Migrate legacy APPROVED / ENDED statuses to accurate lifecycle statuses
+            // Migrate legacy APPROVED statuses to accurate lifecycle statuses; keep ENDED as-is
             if (Object.keys(description).length > 0) {
                 const now = new Date();
                 await sequelize.query(
@@ -40,10 +53,6 @@ module.exports = {
                     `UPDATE ${TABLE} SET status = 'ACTIVE' WHERE status = 'APPROVED' AND endDate <= :now`,
                     { replacements: { now }, transaction }
                 );
-                await sequelize.query(
-                    `UPDATE ${TABLE} SET status = 'ENDED_EARLY' WHERE status = 'ENDED'`,
-                    { transaction }
-                );
             }
         });
     },
@@ -54,14 +63,10 @@ module.exports = {
         }
     }) => {
         await sequelize.transaction(async (transaction) => {
-            const description = await queryInterface.describeTable(TABLE).catch(() => ({}));
+            const description = await describeIfExists(queryInterface);
             if (Object.keys(description).length > 0) {
                 await sequelize.query(
                     `UPDATE ${TABLE} SET status = 'APPROVED' WHERE status IN ('SCHEDULED', 'ACTIVE', 'EXPIRED')`,
-                    { transaction }
-                );
-                await sequelize.query(
-                    `UPDATE ${TABLE} SET status = 'ENDED' WHERE status = 'ENDED_EARLY'`,
                     { transaction }
                 );
             }

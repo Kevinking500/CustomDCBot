@@ -123,7 +123,7 @@ describe('LOA approve/deny permission gating', () => {
             }
         });
         await handler.run(client, interaction);
-        expect(interaction.reply).toHaveBeenCalledWith(
+        expect(interaction.followUp).toHaveBeenCalledWith(
             expect.objectContaining({content: 'staff-management-system.err-req-hndl(status=staff-management-system.status-label-approved)'})
         );
     });
@@ -245,13 +245,17 @@ describe('activity-check ac-respond', () => {
             {id: 'u3', user: {bot: false}, roles: {cache: {some: () => true}}}
         ];
         const interaction = baseInteraction('staff-mgmt_ac-respondents_7', {
+            member: {
+                permissions: {has: () => false},
+                roles: {cache: {some: (fn) => fn({id: 'staff'})}}
+            },
             guild: {
                 id: 'g1',
                 members: {cache: {filter: (fn) => ({size: members.filter(fn).length})}}
             }
         });
         await handler.run(client, interaction);
-        const embed = interaction.reply.mock.calls[0][0].embeds[0];
+        const embed = interaction.editReply.mock.calls[0][0].embeds[0];
         expect(embed.title).toBe('staff-management-system.ac-respondents-title(id=7)');
         expect(embed.description).not.toContain('Activity Check ID:');
         expect(embed.description).toContain('2 / 3');

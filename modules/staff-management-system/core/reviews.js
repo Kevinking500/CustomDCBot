@@ -21,6 +21,7 @@ const {
     getSafeChannelId,
     applyFooter,
     buildPaginationRow,
+    chunkFieldLines,
     checkStaffPermissions,
     formatFriendlyDiscordError,
     fetchMember,
@@ -96,9 +97,20 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
         });
     }
 
+    const cleanComment = String(comment || '').trim();
+    if (!cleanComment) return interaction.editReply({
+        content: localize('staff-management-system', 'err-empty-field', { field: 'Comment' })
+    });
+    if (cleanComment.length > 1000) return interaction.editReply({
+        content: localize('staff-management-system', 'err-field-too-long', { field: 'Comment', max: 1000 })
+    });
+
     const targetMember = await fetchMember(interaction.guild, targetUser.id);
     if (!targetMember) return interaction.editReply({
         content: localize('staff-management-system', 'err-not-mem')
+    });
+    if (targetUser.bot || targetMember.user?.bot) return interaction.editReply({
+        content: localize('staff-management-system', 'err-bot-target')
     });
     if (!config.allowSelfRating && targetUser.id === interaction.user.id) return interaction.editReply({
         content: localize('staff-management-system', 'err-self-rate')
@@ -124,7 +136,7 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
         targetId: targetUser.id,
         authorId: interaction.user.id,
         stars,
-        comment
+        comment: cleanComment
     });
     const reviewId = review?.id ?? '';
 
@@ -136,7 +148,7 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
         '%reviewer-name%': interaction.user.username || interaction.user.id,
         '%stars%': '⭐'.repeat(stars),
         '%rating%': stars.toString(),
-        '%comment%': comment,
+        '%comment%': cleanComment,
         '%staff-avatar%': targetUser.displayAvatarURL({dynamic: true}),
         '%reviewer-avatar%': interaction.user.displayAvatarURL({dynamic: true})
     };
@@ -162,7 +174,10 @@ async function submitReview(client, interaction, targetUser, stars, comment) {
             client.logger?.error?.(localize('staff-management-system', 'log-rev-send-fail', { error: e.message }));
             return null;
         });
-        if (!sentMessage) return;
+        if (!sentMessage) {
+            await review?.destroy?.().catch(() => {});
+            return interaction.editReply({ content: localize('staff-management-system', 'err-rev-log-send') });
+        }
 
         const updates = { messageUrl: sentMessage.url };
         let threadCreated = false;
@@ -350,7 +365,7 @@ async function handleReviewThanksSubmit(client, interaction, reviewIdRaw) {
     const template = prepareEmbedTemplate(config.sayThanksMessage);
     const templateUsesMsgParam = template && JSON.stringify(template).includes('%message%');
 
-    const dmOpts = await embedTypeV2(template, placeholders) || {
+    const dmOpts = (template ? await embedTypeV2(template, placeholders) : null) || {
         content: localize('staff-management-system', 'rev-thanks-fallback', {
             staff: interaction.user.toString(),
             id: review.id
@@ -383,22 +398,40 @@ async function handleReviewThanksSubmit(client, interaction, reviewIdRaw) {
         }
     }
 
+    const canEditSource = typeof interaction.deferUpdate === 'function' && Boolean(interaction.message);
+    let claimedThanks = false;
+    if (typeof Review.update === 'function') {
+        const res = await Review.update(
+            { thanksSent: true },
+            { where: { id: review.id, thanksSent: false } }
+        );
+        const affected = Array.isArray(res) ? res[0] : res;
+        if (affected === 0) {
+            return interaction.reply({
+                content: localize('staff-management-system', 'err-rev-thanks-sent'),
+                flags: MessageFlags.Ephemeral
+            });
+        }
+        claimedThanks = true;
+    }
+
+    if (canEditSource) await interaction.deferUpdate();
+
     try {
         await authorUser.send(dmOpts);
     } catch (e) {
-        return interaction.reply({
-            content: formatFriendlyDiscordError(e),
-            flags: MessageFlags.Ephemeral
-        });
+        if (claimedThanks) {
+            await Review.update({ thanksSent: false }, { where: { id: review.id } }).catch(() => {});
+        }
+        const errPayload = { content: formatFriendlyDiscordError(e), flags: MessageFlags.Ephemeral };
+        return canEditSource ? interaction.followUp?.(errPayload) : interaction.reply(errPayload);
     }
 
-    await review.update({ thanksSent: true });
+    if (!claimedThanks) await review.update({ thanksSent: true });
 
     // Remove the button completely after use
     const isThreadPrompt = Boolean(review.threadId && interaction.message?.id === review.thanksMessageId);
-    const canEditSource = typeof interaction.deferUpdate === 'function' && Boolean(interaction.message);
     if (canEditSource) {
-        await interaction.deferUpdate();
         if (isThreadPrompt) {
             await interaction.editReply({
                 content: localize('staff-management-system', 'rev-thread-thanks-done', {
@@ -468,6 +501,8 @@ async function handleReviewDmOffButton(client, interaction, userId) {
     });
 }
 
+const deletingReviews = new Set();
+
 async function deleteReview(client, interaction, reviewId, reason = null) {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const config = getConfig(client, 'reviews') || {};
@@ -489,62 +524,72 @@ async function deleteReview(client, interaction, reviewId, reason = null) {
         });
     }
 
-    const Review = client.models['staff-management-system']['StaffReview'];
-    const review = await Review.findByPk(reviewId);
-    if (!review) {
+    if (deletingReviews.has(reviewId)) {
         return interaction.editReply({
             content: localize('staff-management-system', 'err-rev-not-found')
         });
     }
+    deletingReviews.add(reviewId);
+    try {
+        const Review = client.models['staff-management-system']['StaffReview'];
+        const review = await Review.findByPk(reviewId);
+        if (!review) {
+            return interaction.editReply({
+                content: localize('staff-management-system', 'err-rev-not-found')
+            });
+        }
 
-    const arCheck = await checkAndRecordAntiRaid(client, {
-        interaction,
-        action: 'REVIEW_DELETE',
-        targetId: review.targetId,
-        summary: `Deleted review #${reviewId} for <@${review.targetId}>`
-    });
-    if (!arCheck.allowed) {
-        return interaction.editReply({ content: arCheck.message });
-    }
+        const arCheck = await checkAndRecordAntiRaid(client, {
+            interaction,
+            action: 'REVIEW_DELETE',
+            targetId: review.targetId,
+            summary: `Deleted review #${reviewId} for <@${review.targetId}>`
+        });
+        if (!arCheck.allowed) {
+            return interaction.editReply({ content: arCheck.message });
+        }
 
-    // Best-effort cleanup of posted message & thread in parallel
-    const cleanupTasks = [];
-    if (review.threadId) {
-        cleanupTasks.push((async () => {
-            const thread = await fetchChannel(interaction.guild, review.threadId);
-            if (thread && typeof thread.delete === 'function') {
-                await thread.delete(`Review #${review.id} deleted by ${interaction.user.tag}`).catch(() => {});
-            }
-        })());
-    }
-    const loc = parseMessageUrl(review.messageUrl);
-    if (loc) {
-        cleanupTasks.push((async () => {
-            const channel = await fetchChannel(interaction.guild, loc.channelId);
-            if (channel?.messages?.fetch) {
-                const msg = await channel.messages.fetch(loc.messageId).catch(() => null);
-                if (msg && typeof msg.delete === 'function') {
-                    await msg.delete().catch(() => {});
+        // Best-effort cleanup of posted message & thread in parallel
+        const cleanupTasks = [];
+        if (review.threadId) {
+            cleanupTasks.push((async () => {
+                const thread = await fetchChannel(interaction.guild, review.threadId);
+                if (thread && typeof thread.delete === 'function') {
+                    await thread.delete(`Review #${review.id} deleted by ${interaction.user.tag}`).catch(() => {});
                 }
-            }
-        })());
+            })());
+        }
+        const loc = parseMessageUrl(review.messageUrl);
+        if (loc) {
+            cleanupTasks.push((async () => {
+                const channel = await fetchChannel(interaction.guild, loc.channelId);
+                if (channel?.messages?.fetch) {
+                    const msg = await channel.messages.fetch(loc.messageId).catch(() => null);
+                    if (msg && typeof msg.delete === 'function') {
+                        await msg.delete().catch(() => {});
+                    }
+                }
+            })());
+        }
+        if (cleanupTasks.length > 0) await Promise.all(cleanupTasks);
+
+        await review.destroy();
+
+        client.logger?.info?.(localize('staff-management-system', 'log-rev-deleted', {
+            admin: interaction.user.tag || interaction.user.id,
+            id: reviewId,
+            target: review.targetId,
+            reason: reason || localize('staff-management-system', 'none-provided')
+        }));
+
+        return interaction.editReply({
+            content: localize('staff-management-system', 'succ-rev-deleted', {
+                id: reviewId
+            })
+        });
+    } finally {
+        deletingReviews.delete(reviewId);
     }
-    if (cleanupTasks.length > 0) await Promise.all(cleanupTasks);
-
-    await review.destroy();
-
-    client.logger?.info?.(localize('staff-management-system', 'log-rev-deleted', {
-        admin: interaction.user.tag || interaction.user.id,
-        id: reviewId,
-        target: review.targetId,
-        reason: reason || localize('staff-management-system', 'none-provided')
-    }));
-
-    return interaction.editReply({
-        content: localize('staff-management-system', 'succ-rev-deleted', {
-            id: reviewId
-        })
-    });
 }
 
 async function buildReviewBlocklistPayload(client, targetUser) {
@@ -603,12 +648,22 @@ async function handleReviewBlocklistCommand(client, interaction, targetUser) {
 }
 
 async function handleReviewBlockButton(client, interaction, targetUserId) {
+    const config = getConfig(client, 'reviews') || {};
+    if (!config.enableReviews) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-feat-disabled', { feature: 'Reviews' }), flags: MessageFlags.Ephemeral });
+    }
     const generalConfig = getConfig(client, 'configuration');
     if (!checkStaffPermissions(interaction.member, generalConfig, 'supervisor')) {
         return interaction.reply({
             content: localize('staff-management-system', 'err-gen-no-perm'),
             flags: MessageFlags.Ephemeral
         });
+    }
+    if (targetUserId === interaction.guild?.ownerId) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-rev-block-owner'), flags: MessageFlags.Ephemeral });
+    }
+    if (targetUserId === interaction.user.id) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-rev-self-block'), flags: MessageFlags.Ephemeral });
     }
 
     const modal = new ModalBuilder()
@@ -621,6 +676,7 @@ async function handleReviewBlockButton(client, interaction, targetUserId) {
                 .setCustomId('reason')
                 .setLabel(localize('staff-management-system', 'mod-rev-block-reason'))
                 .setStyle(TextInputStyle.Paragraph)
+                .setMaxLength(1000)
                 .setRequired(true)
         )
     );
@@ -628,12 +684,22 @@ async function handleReviewBlockButton(client, interaction, targetUserId) {
 }
 
 async function handleReviewBlockSubmit(client, interaction, targetUserId) {
+    const config = getConfig(client, 'reviews') || {};
+    if (!config.enableReviews) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-feat-disabled', { feature: 'Reviews' }), flags: MessageFlags.Ephemeral });
+    }
     const generalConfig = getConfig(client, 'configuration');
     if (!checkStaffPermissions(interaction.member, generalConfig, 'supervisor')) {
         return interaction.reply({
             content: localize('staff-management-system', 'err-gen-no-perm'),
             flags: MessageFlags.Ephemeral
         });
+    }
+    if (targetUserId === interaction.guild?.ownerId) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-rev-block-owner'), flags: MessageFlags.Ephemeral });
+    }
+    if (targetUserId === interaction.user.id) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-rev-self-block'), flags: MessageFlags.Ephemeral });
     }
 
     const reason = interaction.fields.getTextInputValue('reason').trim();
@@ -643,6 +709,25 @@ async function handleReviewBlockSubmit(client, interaction, targetUserId) {
             flags: MessageFlags.Ephemeral
         });
     }
+    if (reason.length > 1000) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-field-too-long', { field: localize('staff-management-system', 'general-rsn'), max: 1000 }),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    const canUpdate = typeof interaction.deferUpdate === 'function' && Boolean(interaction.message);
+    if (canUpdate) await interaction.deferUpdate();
+
+    const targetMember = interaction.guild ? await fetchMember(interaction.guild, targetUserId) : null;
+    if (targetMember && !interaction.member?.permissions?.has?.('Administrator') && interaction.user.id !== interaction.guild?.ownerId) {
+        const actorPos = interaction.member?.roles?.highest?.position;
+        const targetPos = targetMember.roles?.highest?.position;
+        if (typeof actorPos === 'number' && typeof targetPos === 'number' && targetPos >= actorPos) {
+            const msg = { content: localize('staff-management-system', 'err-rev-block-hier'), flags: MessageFlags.Ephemeral };
+            return canUpdate ? interaction.followUp(msg) : interaction.reply(msg);
+        }
+    }
 
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
@@ -651,7 +736,8 @@ async function handleReviewBlockSubmit(client, interaction, targetUserId) {
         summary: `Blocked <@${targetUserId}> from submitting reviews`
     });
     if (!arCheck.allowed) {
-        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+        const msg = { content: arCheck.message, flags: MessageFlags.Ephemeral };
+        return canUpdate ? interaction.followUp(msg) : interaction.reply(msg);
     }
 
     const Profile = client.models['staff-management-system']['StaffProfile'];
@@ -667,9 +753,6 @@ async function handleReviewBlockSubmit(client, interaction, targetUserId) {
         target: targetUserId,
         reason
     }));
-
-    const canUpdate = typeof interaction.deferUpdate === 'function' && Boolean(interaction.message);
-    if (canUpdate) await interaction.deferUpdate();
 
     const targetUser = await fetchUser(client, targetUserId);
     if (!targetUser) {
@@ -694,12 +777,19 @@ async function handleReviewBlockSubmit(client, interaction, targetUserId) {
 }
 
 async function handleReviewUnblockButton(client, interaction, targetUserId) {
+    const config = getConfig(client, 'reviews') || {};
+    if (!config.enableReviews) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-feat-disabled', { feature: 'Reviews' }), flags: MessageFlags.Ephemeral });
+    }
     const generalConfig = getConfig(client, 'configuration');
     if (!checkStaffPermissions(interaction.member, generalConfig, 'supervisor')) {
         return interaction.reply({
             content: localize('staff-management-system', 'err-gen-no-perm'),
             flags: MessageFlags.Ephemeral
         });
+    }
+    if (targetUserId === interaction.user.id && interaction.user.id !== interaction.guild?.ownerId) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-rev-self-block'), flags: MessageFlags.Ephemeral });
     }
 
     await interaction.deferUpdate();
@@ -740,8 +830,9 @@ async function generateReviewHistoryResponse(client, targetUser, page = 1) {
         flags: MessageFlags.Ephemeral
     };
 
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
     const limit = 8;
-    const offset = (page - 1) * limit;
+    const offset = (safePage - 1) * limit;
     const Review = client.models['staff-management-system']['StaffReview'];
 
     const {count, rows} = await Review.findAndCountAll({
@@ -765,25 +856,27 @@ async function generateReviewHistoryResponse(client, targetUser, page = 1) {
         .setThumbnail(targetUser.displayAvatarURL({ dynamic: true }))
     );
 
-    const fieldValue = rows.length > 0
-        ? rows.map(r => {
+    if (rows.length > 0) {
+        const items = rows.map(r => {
             const raw = String(r.comment || '');
-            const comment = raw.length > 90 ? `${raw.slice(0, 87)}...` : raw;
+            const comment = raw.length > 180 ? `${raw.slice(0, 177)}...` : raw;
             return `**#${r.id} • ${'⭐'.repeat(r.stars)}** ${localize('staff-management-system', 'label-by')} <@${r.authorId}>${r.messageUrl
                 ? ` • [Jump](${r.messageUrl})`
                 : ''}\n"${comment}"`;
-        }).join('\n\n')
-        : localize('staff-management-system', 'p-no-hist');
-    embed.addFields({
-        name: localize('staff-management-system', 'label-hist'),
-        value: fieldValue.length > 1024 ? `${fieldValue.slice(0, 1021)}...` : fieldValue
-    });
+        });
+        embed.addFields(chunkFieldLines(localize('staff-management-system', 'label-hist'), items, '\n\n'));
+    } else {
+        embed.addFields({
+            name: localize('staff-management-system', 'label-hist'),
+            value: localize('staff-management-system', 'p-no-hist')
+        });
+    }
 
     const row = buildPaginationRow(
-        `staff-mgmt_rev-page_${targetUser.id}_${page - 1}`,
+        `staff-mgmt_rev-page_${targetUser.id}_${safePage - 1}`,
         'page_count_disabled',
-        `staff-mgmt_rev-page_${targetUser.id}_${page + 1}`,
-        page,
+        `staff-mgmt_rev-page_${targetUser.id}_${safePage + 1}`,
+        safePage,
         Math.ceil(count / limit) || 1
     );
     return {

@@ -235,7 +235,9 @@ describe('panel page limit/offset split (3 then 5)', () => {
     });
 
     test('infractions page 2 fetches 5 items at offset 3', async () => {
-        const findAll = jest.fn().mockResolvedValue([]);
+        const findAll = jest.fn()
+            .mockResolvedValueOnce(Array.from({length: 10}, (_, i) => ({type: 'Warning', id: i})))
+            .mockResolvedValueOnce([]);
         const client = makeClient({Infraction: modelStub({findAll})});
         await mgmt.generatePanelInfractions(client, makeUser(), 2);
         const opts = findAll.mock.calls.at(-1)[0];
@@ -247,7 +249,7 @@ describe('panel page limit/offset split (3 then 5)', () => {
         const findAll = jest.fn().mockResolvedValue([]);
         const client = makeClient({
             Promotion: modelStub({
-                count: jest.fn().mockResolvedValue(0),
+                count: jest.fn().mockResolvedValue(20),
                 findAll
             })
         });
@@ -519,34 +521,34 @@ describe('voidInfraction', () => {
     });
 
     test('voids a regular infraction', async () => {
-        const update = jest.fn().mockResolvedValue();
+        const update = jest.fn().mockResolvedValue([1]);
         const record = {
             caseId: 3,
             active: true,
             type: 'Warning',
-            update
+            update: jest.fn().mockResolvedValue()
         };
-        const client = makeClient({Infraction: modelStub({findByPk: jest.fn().mockResolvedValue(record)})},
+        const client = makeClient({Infraction: modelStub({findByPk: jest.fn().mockResolvedValue(record), update})},
             {
                 infractions: {enableInfractions: true},
                 configuration: {}
             });
         const interaction = voidInteraction();
         await mgmt.voidInfraction(client, interaction, '3');
-        expect(update).toHaveBeenCalledWith({active: false});
+        expect(update).toHaveBeenCalledWith({active: false}, {where: {caseId: 3, active: true}});
         expect(interaction.editReply).toHaveBeenCalledWith(expect.objectContaining({
             content: expect.stringContaining('succ-void')
         }));
     });
 
     test('restores suspended roles when voiding a suspension', async () => {
-        const update = jest.fn().mockResolvedValue();
+        const update = jest.fn().mockResolvedValue([1]);
         const record = {
             caseId: 4,
             active: true,
             type: 'Suspension',
             userId: 'target',
-            update
+            update: jest.fn().mockResolvedValue()
         };
         const profile = {
             isSuspended: true,
@@ -560,7 +562,7 @@ describe('voidInfraction', () => {
             }
         };
         const client = makeClient({
-            Infraction: modelStub({findByPk: jest.fn().mockResolvedValue(record)}),
+            Infraction: modelStub({findByPk: jest.fn().mockResolvedValue(record), update}),
             StaffProfile: modelStub({findOne: jest.fn().mockResolvedValue(profile)})
         }, {
             infractions: {
@@ -572,12 +574,13 @@ describe('voidInfraction', () => {
         const interaction = voidInteraction();
         interaction.guild.members.fetch = jest.fn().mockResolvedValue(member);
         await mgmt.voidInfraction(client, interaction, '4');
+        expect(update).toHaveBeenCalledWith({active: false}, {where: {caseId: 4, active: true}});
         expect(member.roles.add).toHaveBeenCalledWith(['r1', 'r2']);
         expect(member.roles.remove).toHaveBeenCalledWith('susp-role');
         expect(profile.update).toHaveBeenCalledWith({
             isSuspended: false,
             suspendedRoles: '[]'
         });
-        expect(record.update).toHaveBeenCalledWith({active: false});
+        expect(update).toHaveBeenCalledWith({active: false}, {where: {caseId: 4, active: true}});
     });
 });

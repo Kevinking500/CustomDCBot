@@ -64,7 +64,7 @@ describe('staff-management-system LoaRequest V1 & V2 migrations', () => {
             u_sched: 'SCHEDULED',
             u_act: 'ACTIVE',
             u_exp: 'ACTIVE',
-            u_early: 'ENDED_EARLY'
+            u_early: 'ENDED'
         });
 
         await sequelize.close();

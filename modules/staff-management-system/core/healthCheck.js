@@ -38,7 +38,8 @@ const SEND_PERMS = [
 ];
 
 function formatMissingPerms(channel, me, requiredFlags) {
-    if (!me || typeof channel?.permissionsFor !== 'function') return [];
+    if (!me) return ['bot member unavailable'];
+    if (typeof channel?.permissionsFor !== 'function') return [];
     const perms = channel.permissionsFor(me);
     if (!perms || typeof perms.has !== 'function') return [];
     const names = {
@@ -55,6 +56,9 @@ async function checkChannelFeature(client, guild, me, channelId, requiredFlags) 
     if (!channelId) return null;
     const channel = await fetchChannel(guild, channelId);
     if (!channel) return `configured channel (${channelId}) no longer exists`;
+    if ((typeof channel.isTextBased === 'function' && !channel.isTextBased()) || (typeof channel.isDMBased === 'function' && channel.isDMBased())) {
+        return `configured channel #${channel.name || channelId} is not a sendable guild text channel`;
+    }
     const missing = formatMissingPerms(channel, me, requiredFlags);
     if (missing.length > 0) return `missing permission(s) in #${channel.name || channelId}: ${missing.join(', ')}`;
     return null;
@@ -64,10 +68,12 @@ async function checkRoleManageable(guild, me, roleId) {
     if (!roleId) return null;
     const role = guild.roles?.cache?.get?.(roleId) || await guild.roles?.fetch?.(roleId).catch(() => null);
     if (!role) return `configured role (${roleId}) no longer exists`;
-    if (me?.permissions?.has && !me.permissions.has(PermissionsBitField.Flags.ManageRoles)) {
+    if (role.managed) return `role "${role.name || roleId}" is managed by an integration and cannot be assigned or removed`;
+    if (!me) return `could not verify bot permissions for role "${role.name || roleId}"`;
+    if (me.permissions?.has && !me.permissions.has(PermissionsBitField.Flags.ManageRoles)) {
         return `missing Manage Roles permission for role "${role.name || roleId}"`;
     }
-    const botHighest = me?.roles?.highest?.position;
+    const botHighest = me.roles?.highest?.position;
     if (typeof botHighest === 'number' && typeof role.position === 'number' && role.position >= botHighest) {
         return `role "${role.name || roleId}" is equal to or above the bot's highest role`;
     }
@@ -126,6 +132,8 @@ async function runStartupSelfCheck(client, guild) {
         const statusCfg = getConfig(client, 'status') || {};
         const acCfg = getConfig(client, 'activity-checks') || {};
         const infCfg = getConfig(client, 'infractions') || {};
+        const promCfg = getConfig(client, 'promotions') || {};
+        const revCfg = getConfig(client, 'reviews') || {};
         const arCfg = getConfig(client, 'anti-raid') || {};
 
         const tasks = [];
@@ -147,10 +155,14 @@ async function runStartupSelfCheck(client, guild) {
             if (shiftsCfg.enableLeaderboard) {
                 queueChannel('liveLeaderboard', getSafeChannelId(shiftsCfg.leaderboardChannel), BOARD_PERMS);
             }
+            if (shiftsCfg.logShiftChanges) {
+                queueChannel('shiftLogChannel', getSafeChannelId(shiftsCfg.shiftLogChannel), SEND_PERMS);
+            }
             queueRole('onDutyRole', shiftsCfg.onDutyRole);
         }
 
         if (statusCfg.enableStatusSystem) {
+            queueChannel('statusLogChannel', getSafeChannelId(statusCfg.statusLogChannel), SEND_PERMS);
             if (statusCfg.enableLoa) {
                 queueChannel('loaBoard', getSafeChannelId(statusCfg.loaBoardChannel), BOARD_PERMS);
                 queueRole('loaRole', statusCfg.loaRole);
@@ -165,8 +177,22 @@ async function runStartupSelfCheck(client, guild) {
             queueChannel('activityChecks', getSafeChannelId(acCfg.sendingChannel), SEND_PERMS);
         }
 
-        if (infCfg.enableInfractions && infCfg.enableSuspensions) {
-            queueRole('suspensionRole', infCfg.suspensionRole);
+        if (infCfg.enableInfractions) {
+            queueChannel('infractionLogChannel', getSafeChannelId(infCfg.infractionLogChannel), SEND_PERMS);
+            if (infCfg.enableSuspensions) {
+                queueRole('suspensionRole', infCfg.suspensionRole);
+            }
+        }
+
+        if (promCfg.enablePromotions) {
+            queueChannel('promotionLogChannel', getSafeChannelId(promCfg.promotionLogChannel), SEND_PERMS);
+            if (promCfg.requireApproval) {
+                queueChannel('promotionApprovalChannel', getSafeChannelId(promCfg.approvalChannel), SEND_PERMS);
+            }
+        }
+
+        if (revCfg.enableReviews) {
+            queueChannel('reviewLogChannel', getSafeChannelId(revCfg.reviewLogChannel), SEND_PERMS);
         }
 
         if (arCfg.enableAntiRaid !== false) {

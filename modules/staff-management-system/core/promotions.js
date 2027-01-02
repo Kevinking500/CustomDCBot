@@ -107,7 +107,7 @@ async function finalizePromotion(client, guild, targetMember, newRole, issuerUse
                 client.logger.error(localize('staff-management-system', 'log-promo-msg-error', { e: e.message }));
                 return null;
             });
-            if (sentMessage) await record.update({ messageUrl: sentMessage.url });
+            if (sentMessage) await record.update({ messageUrl: sentMessage.url }).catch(e => client.logger?.warn?.(localize('staff-management-system', 'log-msg-url-update-fail', { id: record.id, error: e.message })));
         })());
     }
 
@@ -134,6 +134,12 @@ async function finalizePromotion(client, guild, targetMember, newRole, issuerUse
 // ---------- Promotions ----------
 async function promoteUser(client, interaction, targetMember, newRole, reason) {
     await interaction.deferReply({ephemeral: true});
+    if (!targetMember) return interaction.editReply({
+        content: localize('staff-management-system', 'err-gen-no-user')
+    });
+    if (targetMember.user?.bot) return interaction.editReply({
+        content: localize('staff-management-system', 'err-bot-target')
+    });
     const config = getConfig(client, 'promotions');
     if (!config?.enablePromotions) return interaction.editReply({
         content: localize('staff-management-system', 'err-feat-disabled', {feature: 'Promotions'})
@@ -156,24 +162,42 @@ async function promoteUser(client, interaction, targetMember, newRole, reason) {
         return interaction.editReply({ content: actorRoleError });
     }
 
-    const finalReason = reason && reason.trim() !== ''
-        ? reason
+    const trimmedReason = reason && typeof reason === 'string' ? reason.trim() : '';
+    if (trimmedReason.length > 1024) {
+        return interaction.editReply({
+            content: localize('staff-management-system', 'err-field-too-long', {
+                field: localize('staff-management-system', 'general-rsn'),
+                max: 1024
+            })
+        });
+    }
+    const finalReason = trimmedReason !== ''
+        ? trimmedReason
         : localize('staff-management-system', 'none-provided');
     const channelOverride = interaction.options.getChannel('channel');
-
-    const arCheck = await checkAndRecordAntiRaid(client, {
-        interaction,
-        action: 'PROMOTION',
-        targetId: targetMember.id,
-        summary: `Promoted <@${targetMember.id}> to <@&${newRole.id}>`
-    });
-    if (!arCheck.allowed) {
-        return interaction.editReply({ content: arCheck.message });
+    if (channelOverride) {
+        if (channelOverride.guildId && interaction.guild?.id && channelOverride.guildId !== interaction.guild.id) {
+            return interaction.editReply({ content: localize('staff-management-system', 'err-promo-channel-perm') });
+        }
+        if (typeof channelOverride.permissionsFor === 'function') {
+            const perms = channelOverride.permissionsFor(interaction.member);
+            if (!perms || !perms.has?.('ViewChannel') || !perms.has?.('SendMessages') || !perms.has?.('EmbedLinks')) {
+                return interaction.editReply({ content: localize('staff-management-system', 'err-promo-channel-perm') });
+            }
+        }
     }
 
     const Promotion = client.models['staff-management-system']['Promotion'];
 
+    // Pending promotions only count toward anti-raid when approved
     if (shouldRequireApproval(interaction.member, generalConfig, config)) {
+        const approvalChannelId = getSafeChannelId(config.promotionApprovalChannel)
+            || getSafeChannelId(generalConfig?.generalLogChannel);
+        const approvalChannel = approvalChannelId ? await fetchChannel(interaction.guild, approvalChannelId) : null;
+        if (!approvalChannel?.send) {
+            return interaction.editReply({ content: localize('staff-management-system', 'err-promo-log-send') });
+        }
+
         const record = await Promotion.create({
             userId: targetMember.id,
             issuerId: interaction.user.id,
@@ -182,53 +206,48 @@ async function promoteUser(client, interaction, targetMember, newRole, reason) {
             status: 'PENDING'
         });
 
-        const approvalChannelId = getSafeChannelId(config.promotionApprovalChannel)
-            || getSafeChannelId(generalConfig?.generalLogChannel);
+        const embed = applyFooter(client, new EmbedBuilder()
+            .setTitle(localize('staff-management-system', 'prom-appr-title', { id: record.id }))
+            .setDescription(localize('staff-management-system', 'prom-appr-desc', {
+                user: targetMember.user.toString(),
+                role: newRole.toString(),
+                issuer: interaction.user.toString(),
+                reason: finalReason
+            }).slice(0, 4096))
+            .setThumbnail(targetMember.user.displayAvatarURL({ dynamic: true }))
+            .setColor('Gold')
+        );
 
-        if (approvalChannelId) {
-            const approvalChannel = await fetchChannel(interaction.guild, approvalChannelId);
-            if (approvalChannel) {
-                const embed = applyFooter(client, new EmbedBuilder()
-                    .setTitle(localize('staff-management-system', 'prom-appr-title', { id: record.id }))
-                    .setDescription(localize('staff-management-system', 'prom-appr-desc', {
-                        user: targetMember.user.toString(),
-                        role: newRole.toString(),
-                        issuer: interaction.user.toString(),
-                        reason: finalReason
-                    }))
-                    .setThumbnail(targetMember.user.displayAvatarURL({ dynamic: true }))
-                    .setColor('Gold')
-                );
+        const row = new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setCustomId(`staff-mgmt_prom-appr_${record.id}`)
+                .setLabel(localize('staff-management-system', 'btn-prom-approve'))
+                .setStyle(ButtonStyle.Success),
+            new ButtonBuilder()
+                .setCustomId(`staff-mgmt_prom-deny_${record.id}`)
+                .setLabel(localize('staff-management-system', 'btn-prom-deny'))
+                .setStyle(ButtonStyle.Danger)
+        );
 
-                const row = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder()
-                        .setCustomId(`staff-mgmt_prom-appr_${record.id}`)
-                        .setLabel(localize('staff-management-system', 'btn-prom-approve'))
-                        .setStyle(ButtonStyle.Success),
-                    new ButtonBuilder()
-                        .setCustomId(`staff-mgmt_prom-deny_${record.id}`)
-                        .setLabel(localize('staff-management-system', 'btn-prom-deny'))
-                        .setStyle(ButtonStyle.Danger)
-                );
+        const sentMsg = await approvalChannel.send({
+            embeds: [embed.toJSON()],
+            components: [row.toJSON()]
+        }).catch(e => {
+            client.logger?.error?.(localize('staff-management-system', 'log-promo-msg-error', {
+                e: e.message
+            }));
+            return null;
+        });
 
-                const sentMsg = await approvalChannel.send({
-                    embeds: [embed.toJSON()],
-                    components: [row.toJSON()]
-                }).catch(e => {
-                    client.logger?.error?.(localize('staff-management-system', 'log-promo-msg-error', {
-                        e: e.message
-                    }));
-                    return null;
-                });
-
-                if (sentMsg) {
-                    await record.update({
-                        approvalChannelId: approvalChannel.id,
-                        approvalMessageId: sentMsg.id
-                    });
-                }
-            }
+        if (!sentMsg) {
+            await record.destroy?.().catch(() => {});
+            return interaction.editReply({ content: localize('staff-management-system', 'err-promo-log-send') });
         }
+
+        await record.update({
+            approvalChannelId: approvalChannel.id,
+            approvalMessageId: sentMsg.id
+        });
 
         return interaction.editReply({
             content: localize('staff-management-system', 'succ-promo-pending', {
@@ -243,6 +262,16 @@ async function promoteUser(client, interaction, targetMember, newRole, reason) {
         return interaction.editReply({
             content: localize('staff-management-system', 'err-role-hier')
         });
+    }
+
+    const arCheck = await checkAndRecordAntiRaid(client, {
+        interaction,
+        action: 'PROMOTION',
+        targetId: targetMember.id,
+        summary: `Promoted <@${targetMember.id}> to <@&${newRole.id}>`
+    });
+    if (!arCheck.allowed) {
+        return interaction.editReply({ content: arCheck.message });
     }
 
     const record = await Promotion.create({
@@ -307,9 +336,11 @@ async function handlePromotionApproveButton(client, interaction, recordId) {
         });
     }
 
+    await interaction.deferUpdate();
+
     const targetMember = await fetchMember(interaction.guild, record.userId);
     if (!targetMember) {
-        return interaction.reply({
+        return interaction.followUp({
             content: localize('staff-management-system', 'err-gen-no-user'),
             flags: MessageFlags.Ephemeral
         });
@@ -318,7 +349,7 @@ async function handlePromotionApproveButton(client, interaction, recordId) {
     const newRole = interaction.guild.roles.cache.get(record.newRole)
         || await interaction.guild.roles.fetch(record.newRole).catch(() => null);
     if (!newRole) {
-        return interaction.reply({
+        return interaction.followUp({
             content: localize('staff-management-system', 'err-unknown-role'),
             flags: MessageFlags.Ephemeral
         });
@@ -326,8 +357,15 @@ async function handlePromotionApproveButton(client, interaction, recordId) {
 
     const actorRoleError = checkPromotionActorRole(interaction.guild, interaction.member, newRole);
     if (actorRoleError) {
-        return interaction.reply({
+        return interaction.followUp({
             content: actorRoleError,
+            flags: MessageFlags.Ephemeral
+        });
+    }
+
+    if (config.autoAddRole && (interaction.guild.members.me?.roles?.highest?.position ?? 0) <= newRole.position) {
+        return interaction.followUp({
+            content: localize('staff-management-system', 'err-role-hier'),
             flags: MessageFlags.Ephemeral
         });
     }
@@ -339,13 +377,11 @@ async function handlePromotionApproveButton(client, interaction, recordId) {
         summary: `Approved promotion #${record.id} for <@${record.userId}> to <@&${newRole.id}>`
     });
     if (!arCheck.allowed) {
-        return interaction.reply({
+        return interaction.followUp({
             content: arCheck.message,
             flags: MessageFlags.Ephemeral
         });
     }
-
-    await interaction.deferUpdate();
 
     let claimedAtomically = false;
     if (typeof Promotion.update === 'function') {
@@ -468,6 +504,7 @@ async function handlePromotionDenyButton(client, interaction, recordId) {
                 .setCustomId('reason')
                 .setLabel(localize('staff-management-system', 'mod-prom-deny-reason'))
                 .setStyle(TextInputStyle.Paragraph)
+                .setMaxLength(1000)
                 .setRequired(false)
         )
     );
@@ -499,7 +536,10 @@ async function handlePromotionDenySubmit(client, interaction, recordId) {
         });
     }
 
-    const denyReason = interaction.fields.getTextInputValue('reason')?.trim() || '';
+    const denyReason = (interaction.fields.getTextInputValue('reason')?.trim() || '').slice(0, 1024);
+    if (interaction.message && typeof interaction.deferUpdate === 'function') {
+        await interaction.deferUpdate();
+    }
     if (typeof Promotion.update === 'function') {
         const res = await Promotion.update(
             { status: 'DENIED', approverId: interaction.user.id },
@@ -507,10 +547,9 @@ async function handlePromotionDenySubmit(client, interaction, recordId) {
         );
         const affected = Array.isArray(res) ? res[0] : res;
         if (affected === 0) {
-            return interaction.reply({
-                content: localize('staff-management-system', 'err-promo-already-handled'),
-                flags: MessageFlags.Ephemeral
-            });
+            return interaction.message && typeof interaction.deferUpdate === 'function'
+                ? interaction.followUp({ content: localize('staff-management-system', 'err-promo-already-handled'), flags: MessageFlags.Ephemeral })
+                : interaction.reply({ content: localize('staff-management-system', 'err-promo-already-handled'), flags: MessageFlags.Ephemeral });
         }
         record.status = 'DENIED';
         record.approverId = interaction.user.id;
@@ -544,7 +583,6 @@ async function handlePromotionDenySubmit(client, interaction, recordId) {
     }
 
     if (interaction.message && typeof interaction.deferUpdate === 'function') {
-        await interaction.deferUpdate();
         await interaction.editReply({
             embeds: [embed.toJSON()],
             components: []
@@ -564,9 +602,10 @@ async function handlePromotionDenySubmit(client, interaction, recordId) {
 
 // ----- Generates promotion history & embed -----
 async function generatePromotionHistoryResponse(client, targetUser, page = 1) {
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
     const Promotion = client.models['staff-management-system']['Promotion'];
     const limit = 5;
-    const offset = (page - 1) * limit;
+    const offset = (safePage - 1) * limit;
 
     const {count, rows} = await Promotion.findAndCountAll({
         where: {
@@ -588,20 +627,28 @@ async function generatePromotionHistoryResponse(client, targetUser, page = 1) {
         .setColor('Gold')
     );
 
-    const desc = rows.map((r, i) => {
+    const lines = rows.map((r, i) => {
         const link = r.messageUrl ? ` • [Jump](${r.messageUrl})` : '';
         const statusBadge = r.status && r.status !== 'APPROVED' ? ` [${formatStatusLabel(r.status)}]` : '';
-        return `**${offset + i + 1}. ${dateToDiscordTimestamp(r.createdAt, 'F')}${statusBadge}**\n**${localize('staff-management-system', 'label-role')}:** <@&${r.newRole}>\n**${localize('staff-management-system', 'label-prom-by')}:** <@${r.issuerId}>\n**${localize('staff-management-system', 'general-rsn')}:** ${r.reason}${link}`;
-    }).join('\n\n');
+        const rawReason = String(r.reason || '');
+        const shortReason = rawReason.length > 500 ? `${rawReason.slice(0, 497)}...` : rawReason;
+        return `**${offset + i + 1}. ${dateToDiscordTimestamp(r.createdAt, 'F')}${statusBadge}**\n**${localize('staff-management-system', 'label-role')}:** <@&${r.newRole}>\n**${localize('staff-management-system', 'label-prom-by')}:** <@${r.issuerId}>\n**${localize('staff-management-system', 'general-rsn')}:** ${shortReason}${link}`;
+    });
+    let desc = '';
+    for (const line of lines) {
+        const next = desc ? `${desc}\n\n${line}` : line;
+        if (next.length > 4090) { desc = `${desc}\n...`; break; }
+        desc = next;
+    }
 
     embed.setDescription(desc);
-    embed.addFields({ name: '\u200b', value: localize('staff-management-system', 'page-count', { page, total: totalPages }) });
+    embed.addFields({ name: '\u200b', value: localize('staff-management-system', 'page-count', { page: safePage, total: totalPages }) });
 
     const row = buildPaginationRow(
-        `staff-mgmt_prom-hist_${targetUser.id}_${page - 1}`,
+        `staff-mgmt_prom-hist_${targetUser.id}_${safePage - 1}`,
         'prom_hist_count',
-        `staff-mgmt_prom-hist_${targetUser.id}_${page + 1}`,
-        page,
+        `staff-mgmt_prom-hist_${targetUser.id}_${safePage + 1}`,
+        safePage,
         totalPages
     );
 

@@ -374,7 +374,12 @@ describe('Duty Rework', () => {
         const shiftActive = {
             id: 2, userId: 's1', type: 'Staff',
             startTime: new Date(),
-            endTime: null
+            endTime: null,
+            breaks: '[]',
+            totalBreakSeconds: 0,
+            breakCount: 0,
+            update: jest.fn(async (p) => Object.assign(shiftActive, p)),
+            destroy: jest.fn()
         };
         const client = makeBaseClient({
             shiftRows: [shiftCompleted, shiftActive],
@@ -427,7 +432,7 @@ describe('Duty Rework', () => {
             content: expect.stringContaining('err-srv-wipe-cd')
         }));
 
-        // Recover backup restores ActiveStaff's 7200s shift
+        // Recover backup restores ActiveStaff's completed 7200s shift and the 0s shift ended before wipe
         const recoverInt = {
             customId: 'duty-mgmt_srv-recover-confirm',
             user: realAdmin.user,
@@ -436,9 +441,8 @@ describe('Duty Rework', () => {
             editReply: jest.fn().mockResolvedValue()
         };
         await duty.handleServerRecoverExecute(client, recoverInt);
-        expect(client._shifts.length).toBe(1);
-        expect(client._shifts[0].userId).toBe('s1');
-        expect(client._shifts[0].duration).toBe(7200);
+        expect(client._shifts.length).toBe(2);
+        expect(client._shifts.some(s => s.userId === 's1' && s.duration === 7200)).toBe(true);
         expect(client._meta.get('lastBackup')).toBeNull();
     });
 

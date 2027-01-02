@@ -4,7 +4,8 @@
  * The profiles switch onlyAllowStaffProfile keeps working on top of that. The permission check is the real one.
  */
 jest.mock('../../src/functions/helpers', () => ({
-    embedTypeV2: jest.fn().mockResolvedValue({content: 'rendered'})
+    embedTypeV2: jest.fn().mockResolvedValue({content: 'rendered'}),
+    embedTypeUntrusted: jest.fn().mockResolvedValue({content: 'rendered'})
 }));
 
 const mockPromotions = {
@@ -20,7 +21,7 @@ jest.mock('../../modules/staff-management-system/core/promotions', () => mockPro
 jest.mock('../../modules/staff-management-system/core/reviews', () => mockReviews);
 
 const {MessageFlags} = require('discord.js');
-const {embedTypeV2} = require('../../src/functions/helpers');
+const {embedTypeV2, embedTypeUntrusted} = require('../../src/functions/helpers');
 const mgmt = {
     ...mockPromotions,
     ...mockReviews
@@ -84,6 +85,7 @@ beforeEach(() => {
     mgmt.getPromotionHistory.mockClear();
     mgmt.getReviewHistory.mockClear();
     embedTypeV2.mockClear();
+    embedTypeUntrusted.mockClear();
 });
 
 describe.each([
@@ -126,34 +128,34 @@ describe.each([
         const i = makeInteraction(makeClient(), who);
         await run(i);
         expect(i.editReply).toHaveBeenCalledWith({content: NO_PERM});
-        expect(embedTypeV2).not.toHaveBeenCalled();
+        expect(embedTypeUntrusted).not.toHaveBeenCalled();
         expect(i.guild.members.fetch).not.toHaveBeenCalled();
     });
 
     test.each(ALLOWED_FOR_OTHERS)('%s may view another member\'s profile', async (who) => {
         const i = makeInteraction(makeClient(), who);
         await run(i);
-        expect(embedTypeV2).toHaveBeenCalledTimes(1);
+        expect(embedTypeUntrusted).toHaveBeenCalledTimes(1);
         expect(i.editReply).not.toHaveBeenCalledWith({content: NO_PERM});
     });
 
     test.each([...DENIED_FOR_OTHERS, ...ALLOWED_FOR_OTHERS])('%s may view their own profile when profiles are open to everyone', async (who) => {
         const i = makeInteraction(makeClient(), who, {target: 'me'});
         await run(i);
-        expect(embedTypeV2).toHaveBeenCalledTimes(1);
+        expect(embedTypeUntrusted).toHaveBeenCalledTimes(1);
     });
 
     test('onlyAllowStaffProfile still keeps a non-staff member from their own profile', async () => {
         const i = makeInteraction(makeClient({onlyAllowStaffProfile: true}), 'plainMember', {target: 'me'});
         await run(i);
         expect(i.editReply).toHaveBeenCalledWith({content: 'staff-management-system.err-prof-no-own'});
-        expect(embedTypeV2).not.toHaveBeenCalled();
+        expect(embedTypeUntrusted).not.toHaveBeenCalled();
     });
 
     test('onlyAllowStaffProfile still lets a plain staff member see their own profile but not another one', async () => {
         const own = makeInteraction(makeClient({onlyAllowStaffProfile: true}), 'plainStaff', {target: 'me'});
         await run(own);
-        expect(embedTypeV2).toHaveBeenCalledTimes(1);
+        expect(embedTypeUntrusted).toHaveBeenCalledTimes(1);
         const other = makeInteraction(makeClient({onlyAllowStaffProfile: true}), 'plainStaff');
         await run(other);
         expect(other.editReply).toHaveBeenCalledWith({content: NO_PERM});
@@ -164,6 +166,6 @@ describe.each([
         i.guild.members.fetch = jest.fn().mockResolvedValue(MEMBERS.plainMember);
         await run(i);
         expect(i.editReply).toHaveBeenCalledWith({content: 'staff-management-system.err-prof-no-tgt'});
-        expect(embedTypeV2).not.toHaveBeenCalled();
+        expect(embedTypeUntrusted).not.toHaveBeenCalled();
     });
 });

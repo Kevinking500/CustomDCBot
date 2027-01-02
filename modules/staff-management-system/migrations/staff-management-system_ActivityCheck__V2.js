@@ -2,11 +2,24 @@ const { DataTypes } = require('sequelize');
 
 const TABLE = 'staff_management_activity_checks';
 
+function isMissingTableError(err) {
+    return /no such table|doesn't exist|does not exist/i.test(String(err?.message || err));
+}
+
+async function describeIfExists(queryInterface) {
+    try {
+        return await queryInterface.describeTable(TABLE);
+    } catch (err) {
+        if (isMissingTableError(err)) return {};
+        throw err;
+    }
+}
+
 module.exports = {
     tables: [TABLE],
     up: async ({ context: { queryInterface, sequelize } }) => {
         await sequelize.transaction(async (transaction) => {
-            const description = await queryInterface.describeTable(TABLE).catch(() => ({}));
+            const description = await describeIfExists(queryInterface);
             if (!description.reminderSent) {
                 await queryInterface.addColumn(TABLE, 'reminderSent', {
                     type: DataTypes.BOOLEAN,
@@ -17,7 +30,7 @@ module.exports = {
     },
     down: async ({ context: { queryInterface, sequelize } }) => {
         await sequelize.transaction(async (transaction) => {
-            const description = await queryInterface.describeTable(TABLE).catch(() => ({}));
+            const description = await describeIfExists(queryInterface);
             if (description.reminderSent) {
                 await queryInterface.removeColumn(TABLE, 'reminderSent', { transaction });
             }

@@ -431,7 +431,10 @@ describe('handleStatusView', () => {
 describe('handleStatusList', () => {
     test('reports an empty result set', async () => {
         const client = makeClient();
-        const interaction = {editReply: jest.fn().mockResolvedValue()};
+        const interaction = {
+            member: {permissions: {has: () => false}, roles: {cache: {some: (fn) => fn({id: 'staff'})}}},
+            editReply: jest.fn().mockResolvedValue()
+        };
         await status.handleStatusList(client, interaction, 'LOA', 'active');
         expect(interaction.editReply).toHaveBeenCalledWith(expect.objectContaining({
             content: expect.stringContaining('err-no-recs')
@@ -448,7 +451,10 @@ describe('handleStatusList', () => {
             note: null
         }]);
         const client = makeClient({LoaRequest: modelStub({findAll})});
-        const interaction = {editReply: jest.fn().mockResolvedValue()};
+        const interaction = {
+            member: {permissions: {has: () => false}, roles: {cache: {some: (fn) => fn({id: 'staff'})}}},
+            editReply: jest.fn().mockResolvedValue()
+        };
         await status.handleStatusList(client, interaction, 'LOA', 'active');
         const where = findAll.mock.calls[0][0].where;
         expect(where.status[Op.in]).toEqual(['ACTIVE', 'APPROVED']);
@@ -464,7 +470,10 @@ describe('handleStatusList', () => {
             reason: 'r'
         }]);
         const client = makeClient({LoaRequest: modelStub({findAll})});
-        const interaction = {editReply: jest.fn().mockResolvedValue()};
+        const interaction = {
+            member: {permissions: {has: () => false}, roles: {cache: {some: (fn) => fn({id: 'staff'})}}},
+            editReply: jest.fn().mockResolvedValue()
+        };
         await status.handleStatusList(client, interaction, 'LOA', 'scheduled');
         const where = findAll.mock.calls[0][0].where;
         expect(where.status).toBe('SCHEDULED');
@@ -480,7 +489,10 @@ describe('handleStatusList', () => {
             reason: 'r'
         }]);
         const client = makeClient({LoaRequest: modelStub({findAll})});
-        const interaction = {editReply: jest.fn().mockResolvedValue()};
+        const interaction = {
+            member: {permissions: {has: () => false}, roles: {cache: {some: (fn) => fn({id: 'staff'})}}},
+            editReply: jest.fn().mockResolvedValue()
+        };
         await status.handleStatusList(client, interaction, 'LOA', 'expired');
         const where = findAll.mock.calls[0][0].where;
         expect(where.status[Op.in]).toEqual(['EXPIRED', 'ENDED_EARLY', 'ENDED', 'APPROVED', 'ACTIVE']);
@@ -556,7 +568,10 @@ describe('scheduleStatusExpiry', () => {
         });
         const cb = schedule.scheduleJob.mock.calls[0][2];
         await cb();
-        expect(req.update).toHaveBeenCalledWith({status: 'EXPIRED'});
+        expect(client.models['staff-management-system'].LoaRequest.update).toHaveBeenCalledWith(
+            {status: 'EXPIRED'},
+            expect.objectContaining({where: expect.objectContaining({id: 7})})
+        );
         expect(member.roles.remove).toHaveBeenCalledWith('loa-role');
     });
 
@@ -627,8 +642,7 @@ describe('expiry reminders, live boards, approval timing & user view actions', (
         expect(helpersMock.embedTypeUntrusted).toHaveBeenCalledWith(
             expect.anything(),
             expect.objectContaining({'%hours%': '12', '%note%': 'Covered by @everyone'}),
-            ['%reason%', '%note%'],
-            client
+            ['%reason%', '%note%']
         );
         expect(userSend).toHaveBeenCalledTimes(1);
     });
@@ -740,7 +754,10 @@ describe('expiry reminders, live boards, approval timing & user view actions', (
         };
 
         await coreStatus.handleRequestCancel(client, interaction);
-        expect(req.update).toHaveBeenCalledWith({status: 'CANCELLED'});
+        expect(client.models['staff-management-system'].LoaRequest.update).toHaveBeenCalledWith(
+            {status: 'CANCELLED'},
+            expect.objectContaining({where: expect.objectContaining({id: 60})})
+        );
         expect(logMsgEdit).toHaveBeenCalledTimes(1);
         const edited = logMsgEdit.mock.calls[0][0];
         expect(edited.components).toEqual([]);

@@ -12,7 +12,7 @@ const {
     TextInputStyle,
     MessageFlags
 } = require('discord.js');
-const { embedTypeV2 } = require('../../../src/functions/helpers');
+const { embedTypeUntrusted } = require('../../../src/functions/helpers');
 const { localize } = require('../../../src/functions/localize');
 const {
     canViewRecordsOf,
@@ -129,7 +129,7 @@ async function handleProfileView(client, interaction, targetUser) {
         }) || ''
     };
 
-    const msgOpts = await embedTypeV2(config.profileEmbedMessage, placeholders);
+    const msgOpts = await embedTypeUntrusted(config.profileEmbedMessage, placeholders, ['%nickname%', '%intro%']);
     if (!msgOpts) {
         return interaction.editReply({
             content: localize('staff-management-system', 'err-prof-empty')
@@ -176,16 +176,18 @@ async function handleProfileEdit(client, interaction) {
                     .setCustomId('nickname')
                     .setLabel(localize('staff-management-system', 'prof-edit-nick'))
                     .setStyle(TextInputStyle.Short)
+                    .setMaxLength(64)
                     .setRequired(false)
-                    .setValue(profile?.customNickname || '')
+                    .setValue((profile?.customNickname || '').slice(0, 64))
             ),
         new ActionRowBuilder().addComponents(
             new TextInputBuilder()
                 .setCustomId('intro')
                 .setLabel(localize('staff-management-system', 'prof-edit-intro'))
                 .setStyle(TextInputStyle.Paragraph)
+                .setMaxLength(1000)
                 .setRequired(false)
-                .setValue(profile?.customIntro || '')
+                .setValue((profile?.customIntro || '').slice(0, 1000))
         )
     );
 
@@ -206,6 +208,14 @@ async function handleProfileSelect(client, interaction, ownerId) {
     }
 
     if (selected === 'toggle-rev-dm') {
+        const profilesCfg = client.configurations['staff-management-system']['profiles'];
+        const revCfg = client.configurations['staff-management-system']['reviews'];
+        if (!profilesCfg?.enableProfiles) {
+            return interaction.reply({ content: localize('staff-management-system', 'err-prof-dis'), flags: MessageFlags.Ephemeral });
+        }
+        if (!revCfg?.enableReviews) {
+            return interaction.reply({ content: localize('staff-management-system', 'err-feat-disabled', { feature: 'Reviews' }), flags: MessageFlags.Ephemeral });
+        }
         await interaction.deferUpdate();
         const Profile = client.models['staff-management-system']['StaffProfile'];
         const [profile] = await Profile.findOrCreate({ where: { userId: interaction.user.id } });
@@ -235,6 +245,24 @@ async function handleProfileAdminWipe(client, interaction, targetUser) {
         return interaction.editReply({
             content: localize('staff-management-system', 'err-no-perm')
         });
+    }
+
+    const isOwner = interaction.user.id === interaction.guild?.ownerId;
+    const isAdmin = Boolean(interaction.member?.permissions?.has?.('Administrator'));
+    if (targetUser.id === interaction.guild?.ownerId && !isOwner) {
+        return interaction.editReply({
+            content: localize('staff-management-system', 'err-no-perm')
+        });
+    }
+    const targetMember = interaction.guild ? await fetchMember(interaction.guild, targetUser.id) : null;
+    if (targetMember && !isOwner && !isAdmin && targetUser.id !== interaction.user.id) {
+        const actorPos = interaction.member?.roles?.highest?.position;
+        const targetPos = targetMember.roles?.highest?.position;
+        if (typeof actorPos === 'number' && typeof targetPos === 'number' && targetPos >= actorPos) {
+            return interaction.editReply({
+                content: localize('staff-management-system', 'err-no-perm')
+            });
+        }
     }
 
     const arCheck = await checkAndRecordAntiRaid(client, {

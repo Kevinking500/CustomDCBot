@@ -23,7 +23,7 @@ const {
     runStartupSelfCheck,
     isFeatureDisabled
 } = require('../core/healthCheck');
-const { fetchMember } = require('../core/localHelpers');
+const { fetchMember, filterManageableRoleIds } = require('../core/localHelpers');
 const suspension_check_job = 'staff-management-checks';
 
 registerProtectedMessageProvider(async (client) => {
@@ -101,14 +101,22 @@ module.exports.run = async (client) => {
         }
     }
 
-    if (!isFeatureDisabled(client, 'db:ActivityCheck') && !isFeatureDisabled(client, 'activityChecks')) {
+    if (!isFeatureDisabled(client, 'db:ActivityCheck')) {
         try {
             await restoreActiveActivityChecks(client);
-            initActivityCheckAutomation(client);
         } catch (e) {
             client.logger.error(localize('staff-management-system', 'log-sched-fail', {
                 error: e.message
             }));
+        }
+        if (!isFeatureDisabled(client, 'activityChecks')) {
+            try {
+                initActivityCheckAutomation(client);
+            } catch (e) {
+                client.logger.error(localize('staff-management-system', 'log-sched-fail', {
+                    error: e.message
+                }));
+            }
         }
     }
 
@@ -179,33 +187,60 @@ async function checkExpiredSuspensions(client, guild) {
                 }
             }
             
+            let restoreFailed = false;
             if (member) {
                 if (rolesToRestore.length > 0) {
-                    await member.roles.add(rolesToRestore).catch(e => {
-                        client.logger.warn(localize('staff-management-system', 'log-susp-roles-restore-fail', {
-                            user: member.user.tag,
-                            error: e.message
+                    const { validIds, skippedIds } = await filterManageableRoleIds(guild, rolesToRestore);
+                    if (skippedIds.length > 0) {
+                        client.logger.warn(localize('staff-management-system', 'log-susp-role-skip', {
+                            roles: skippedIds.join(', '),
+                            user: member.user.tag
                         }));
-                    });
+                    }
+                    if (validIds.length > 0) {
+                        await member.roles.add(validIds).catch(e => {
+                            restoreFailed = true;
+                            client.logger.warn(localize('staff-management-system', 'log-susp-roles-restore-fail', {
+                                user: member.user.tag,
+                                error: e.message
+                            }));
+                        });
+                    }
                 }
 
                 if (config.suspensionRole) {
-                    await member.roles.remove(config.suspensionRole).catch(e => {
-                        client.logger.warn(localize('staff-management-system', 'log-susp-role-remove-fail', {
-                            user: member.user.tag,
-                            error: e.message
-                        }));
-                    });
+                    const { validIds: suspValid } = await filterManageableRoleIds(guild, [config.suspensionRole]);
+                    if (suspValid.length > 0 && (!member.roles?.cache?.has || member.roles.cache.has(config.suspensionRole))) {
+                        await member.roles.remove(config.suspensionRole).catch(e => {
+                            restoreFailed = true;
+                            client.logger.warn(localize('staff-management-system', 'log-susp-role-remove-fail', {
+                                user: member.user.tag,
+                                error: e.message
+                            }));
+                        });
+                    }
                 }
             }
 
-            await susp.update({ active: false });
+            if (restoreFailed) continue;
+
+            if (typeof Infraction.update === 'function' && susp.caseId !== undefined) {
+                const res = await Infraction.update(
+                    { active: false },
+                    { where: { caseId: susp.caseId, active: true } }
+                );
+                const affected = Array.isArray(res) ? res[0] : res;
+                if (affected === 0) continue;
+            } else {
+                await susp.update({ active: false });
+            }
 
             if (profile) {
-                await profile.update({
-                    isSuspended: false,
-                    suspendedRoles: null
-                });
+                // If the member left, clear isSuspended now but keep saved roles for restoration on rejoin
+                await profile.update(member
+                    ? { isSuspended: false, suspendedRoles: null }
+                    : { isSuspended: false }
+                );
             }
 
             if (member) {

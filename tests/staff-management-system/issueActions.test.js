@@ -238,12 +238,18 @@ describe('issueSuspension', () => {
                 infractions: {
                     enableInfractions: true,
                     enableSuspensions: true,
-                    suspensionRole: 'susp-role'
+                    suspensionRole: 'susp-role',
+                    suspensionHierarchyRole: 'staff'
+                },
+                configuration: {
+                    staffRoles: ['staff'],
+                    supervisorRoles: ['sup']
                 }
             }
         );
         const target = targetMember();
         const interaction = makeInteraction();
+        interaction.guild.roles.cache.get = (id) => (id === 'staff' ? {id: 'staff', position: 1} : undefined);
         await mgmt.issueSuspension(client, interaction, target, '7d', 'bad behaviour');
         expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
             userId: 'target',

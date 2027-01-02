@@ -21,6 +21,7 @@ const {
     applyFooter,
     formatRoleMentions,
     formatStatusLabel,
+    checkStaffPermissions,
     getIsoWeekNumber,
     chunkFieldLines,
     buildMentionFields,
@@ -184,55 +185,65 @@ function formatBoundedMentionText(members, fallbackText, charBudget = 1800) {
     return text;
 }
 
+const startingActivityChecks = new Set();
+
 // ---------- Activity Checks Lifecycle ----------
 async function startActivityCheck(client, interactionOrChannel, isAutomated = false) {
-    const config = getConfig(client, 'activity-checks') || {};
-    const ActivityCheck = client.models['staff-management-system']['ActivityCheck'];
-
-    if (await ActivityCheck.findOne({ where: { status: 'ACTIVE' } })) {
+    const guildKey = client.guildID || 'global';
+    if (startingActivityChecks.has(guildKey)) {
         return !isAutomated && interactionOrChannel.editReply
             ? interactionOrChannel.editReply({ content: localize('staff-management-system', 'err-ac-act') })
             : null;
     }
+    startingActivityChecks.add(guildKey);
+    try {
+        const config = getConfig(client, 'activity-checks') || {};
+        const ActivityCheck = client.models['staff-management-system']['ActivityCheck'];
 
-    const rolesToCheck = config.targetRoles?.length
-        ? config.targetRoles
-        : (getConfig(client, 'configuration')?.staffRoles || []);
-    if (!rolesToCheck.length) {
-        return !isAutomated && interactionOrChannel.editReply
-            ? interactionOrChannel.editReply({ content: localize('staff-management-system', 'err-ac-norole') })
-            : null;
-    }
+        if (await ActivityCheck.findOne({ where: { status: 'ACTIVE' } })) {
+            return !isAutomated && interactionOrChannel.editReply
+                ? interactionOrChannel.editReply({ content: localize('staff-management-system', 'err-ac-act') })
+                : null;
+        }
 
-    const targetChannel = isAutomated
-        ? interactionOrChannel
-        : (interactionOrChannel.options.getChannel('channel')
-            || interactionOrChannel.guild.channels.cache.get(getSafeChannelId(config.sendingChannel))
-            || interactionOrChannel.channel);
-    if (!targetChannel) {
-        return !isAutomated && interactionOrChannel.editReply
-            ? interactionOrChannel.editReply({ content: localize('staff-management-system', 'err-ac-invchan') })
-            : null;
-    }
+        const rolesToCheck = config.targetRoles?.length
+            ? config.targetRoles
+            : (getConfig(client, 'configuration')?.staffRoles || []);
+        if (!rolesToCheck.length) {
+            return !isAutomated && interactionOrChannel.editReply
+                ? interactionOrChannel.editReply({ content: localize('staff-management-system', 'err-ac-norole') })
+                : null;
+        }
 
-    const durationHours = config.timeframe || 24;
-    const endTime = new Date(Date.now() + durationHours * 60 * 60 * 1000);
-    const generalConfig = getConfig(client, 'configuration') || {};
-    const initiator = isAutomated
-        ? localize('staff-management-system', 'label-system')
-        : (interactionOrChannel.user.username || interactionOrChannel.user.tag || interactionOrChannel.user.id);
+        const targetChannel = isAutomated
+            ? interactionOrChannel
+            : (interactionOrChannel.options.getChannel('channel')
+                || interactionOrChannel.guild.channels.cache.get(getSafeChannelId(config.sendingChannel))
+                || interactionOrChannel.channel);
+        if (!targetChannel) {
+            return !isAutomated && interactionOrChannel.editReply
+                ? interactionOrChannel.editReply({ content: localize('staff-management-system', 'err-ac-invchan') })
+                : null;
+        }
 
-    const record = await ActivityCheck.create({
-        messageId: 'pending',
-        channelId: targetChannel.id,
-        endTime,
-        targetRoles: JSON.stringify(rolesToCheck),
-        status: 'ACTIVE',
-        initiatorId: isAutomated ? null : interactionOrChannel.user.id,
-        isAutomated,
-        reminderSent: false,
-        reminderDisabled: false
-    });
+        const durationHours = config.timeframe || 24;
+        const endTime = new Date(Date.now() + durationHours * 60 * 60 * 1000);
+        const generalConfig = getConfig(client, 'configuration') || {};
+        const initiator = isAutomated
+            ? localize('staff-management-system', 'label-system')
+            : (interactionOrChannel.user.username || interactionOrChannel.user.tag || interactionOrChannel.user.id);
+
+        const record = await ActivityCheck.create({
+            messageId: 'pending',
+            channelId: targetChannel.id,
+            endTime,
+            targetRoles: JSON.stringify(rolesToCheck),
+            status: 'ACTIVE',
+            initiatorId: isAutomated ? null : interactionOrChannel.user.id,
+            isAutomated,
+            reminderSent: false,
+            reminderDisabled: false
+        });
 
     const components = buildCheckActionRows(record.id, {
         includeRespond: true,
@@ -293,6 +304,9 @@ async function startActivityCheck(client, interactionOrChannel, isAutomated = fa
             });
         }
     }
+    } finally {
+        startingActivityChecks.delete(guildKey);
+    }
 }
 
 async function sendActivityCheckReminder(client, checkRecord) {
@@ -312,7 +326,15 @@ async function sendActivityCheckReminder(client, checkRecord) {
     const targetChannel = await fetchChannel(guild, targetChannelId);
     if (!targetChannel) return;
 
-    if (typeof checkRecord.update === 'function') {
+    const ActivityCheck = client.models?.['staff-management-system']?.['ActivityCheck'];
+    if (typeof ActivityCheck?.update === 'function' && checkRecord.id !== undefined) {
+        const res = await ActivityCheck.update(
+            { reminderSent: true },
+            { where: { id: checkRecord.id, status: 'ACTIVE', reminderSent: false, reminderDisabled: false } }
+        );
+        const affected = Array.isArray(res) ? res[0] : res;
+        if (affected === 0) return;
+    } else if (typeof checkRecord.update === 'function') {
         await checkRecord.update({ reminderSent: true });
     }
     checkRecord.reminderSent = true;
@@ -364,9 +386,13 @@ async function scheduleActivityCheckJobs(client, checkRecord) {
     }
 
     schedule.scheduleJob(getAcJobName('end', checkRecord.id), endTime, async () => {
-        const currentCheck = await ActivityCheck.findByPk(checkRecord.id);
-        if (currentCheck && currentCheck.status === 'ACTIVE') {
-            await endActivityCheckProcess(client, currentCheck);
+        try {
+            const currentCheck = await ActivityCheck.findByPk(checkRecord.id);
+            if (currentCheck && currentCheck.status === 'ACTIVE') {
+                await endActivityCheckProcess(client, currentCheck);
+            }
+        } catch (e) {
+            client.logger?.error?.(localize('staff-management-system', 'log-ac-restore-fail', { id: checkRecord.id, error: e.message }));
         }
     });
 
@@ -383,14 +409,18 @@ async function scheduleActivityCheckJobs(client, checkRecord) {
                 await sendActivityCheckReminder(client, checkRecord);
             } else {
                 schedule.scheduleJob(getAcJobName('reminder', checkRecord.id), reminderAt, async () => {
-                    const currentCheck = await ActivityCheck.findByPk(checkRecord.id);
-                    if (
-                        currentCheck
-                        && currentCheck.status === 'ACTIVE'
-                        && !currentCheck.reminderSent
-                        && !currentCheck.reminderDisabled
-                    ) {
-                        await sendActivityCheckReminder(client, currentCheck);
+                    try {
+                        const currentCheck = await ActivityCheck.findByPk(checkRecord.id);
+                        if (
+                            currentCheck
+                            && currentCheck.status === 'ACTIVE'
+                            && !currentCheck.reminderSent
+                            && !currentCheck.reminderDisabled
+                        ) {
+                            await sendActivityCheckReminder(client, currentCheck);
+                        }
+                    } catch (e) {
+                        client.logger?.error?.(localize('staff-management-system', 'log-ac-restore-fail', { id: checkRecord.id, error: e.message }));
                     }
                 });
             }
@@ -403,7 +433,14 @@ async function restoreActiveActivityChecks(client) {
     if (!ActivityCheck) return;
     const activeChecks = await ActivityCheck.findAll({ where: { status: 'ACTIVE' } });
     for (const check of activeChecks) {
-        await scheduleActivityCheckJobs(client, check);
+        try {
+            await scheduleActivityCheckJobs(client, check);
+        } catch (e) {
+            client.logger?.error?.(localize('staff-management-system', 'log-ac-restore-fail', {
+                id: check?.id ?? 'unknown',
+                error: e.message
+            }));
+        }
     }
 }
 
@@ -426,10 +463,8 @@ async function endActivityCheckProcess(client, activeCheck) {
 
     const config = getConfig(client, 'activity-checks') || {};
     const generalConfig = getConfig(client, 'configuration') || {};
-    const logChannel = guild.channels.cache.get(
-        getSafeChannelId(config.logChannel) || getSafeChannelId(generalConfig.generalLogChannel)
-    );
-    if (!logChannel) return;
+    const logChannelId = getSafeChannelId(config.logChannel) || getSafeChannelId(generalConfig.generalLogChannel);
+    const logChannel = logChannelId ? await fetchChannel(guild, logChannelId) : null;
 
     const { responses, responded, exceptions, failed, expectedCount } = await evaluateCheckParticipants(client, guild, activeCheck);
     const initiator = await resolveInitiatorName(client, guild, activeCheck);
@@ -528,8 +563,12 @@ function initActivityCheckAutomation(client) {
     if (!config?.enableActivityChecks || !config?.automatedChecks) return;
 
     let cronString = config.automatedCheckInterval === 'Cronjob'
-        ? config.automatedCheckCronjob
+        ? String(config.automatedCheckCronjob || '').trim()
         : null;
+    if (config.automatedCheckInterval === 'Cronjob' && !cronString) {
+        client.logger?.error?.(localize('staff-management-system', 'log-ac-cron-invalid', { cron: String(config.automatedCheckCronjob || '') }));
+        return;
+    }
     if (!cronString) {
         const dayMap = {
             'Monday': 1,
@@ -540,10 +579,8 @@ function initActivityCheckAutomation(client) {
             'Saturday': 6,
             'Sunday': 7
         }[config.automatedCheckWeekDay] || 1;
-        if (['Weekly', 'Biweekly'].includes(config.automatedCheckInterval)) cronString = `0 12 * * ${dayMap}`;
-        else if (config.automatedCheckInterval === 'Monthly') {
-            const startDay = [1, 8, 15, 22][(config.automatedCheckMonthWeek || 1) - 1];
-            cronString = `0 12 ${startDay}-${startDay + 6} * ${dayMap}`;
+        if (['Weekly', 'Biweekly', 'Monthly'].includes(config.automatedCheckInterval)) {
+            cronString = `0 12 * * ${dayMap}`;
         }
     }
     if (!cronString) return;
@@ -551,17 +588,33 @@ function initActivityCheckAutomation(client) {
     const jobName = 'automated-activity-check';
     const existingJob = schedule.scheduledJobs[jobName];
     if (existingJob) existingJob.cancel();
-    schedule.scheduleJob(jobName, cronString, async () => {
-        if (config.automatedCheckInterval === 'Biweekly' && getIsoWeekNumber(new Date()) % 2 !== 0) {
-            return;
-        }
+    const scheduled = schedule.scheduleJob(jobName, cronString, async () => {
+        try {
+            if (config.automatedCheckInterval === 'Biweekly') {
+                const now = new Date();
+                const utcDay = now.getUTCDay() || 7;
+                const mondayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - utcDay + 1);
+                if (Math.floor(mondayMs / (7 * 86400000)) % 2 !== 0) return;
+            }
+            if (config.automatedCheckInterval === 'Monthly') {
+                const weekIdx = Math.min(4, Math.max(1, parseInt(config.automatedCheckMonthWeek, 10) || 1));
+                const startDay = [1, 8, 15, 22][weekIdx - 1];
+                const dayOfMonth = new Date().getDate();
+                if (dayOfMonth < startDay || dayOfMonth > startDay + 6) return;
+            }
 
-        const channel = client.guilds.cache.get(client.guildID)?.channels.cache.get(getSafeChannelId(config.sendingChannel));
-        if (channel) {
-            client.logger.info(localize('staff-management-system', 'log-ac-auto-start'));
-            await startActivityCheck(client, channel, true);
+            const channel = client.guilds.cache.get(client.guildID)?.channels.cache.get(getSafeChannelId(config.sendingChannel));
+            if (channel) {
+                client.logger.info(localize('staff-management-system', 'log-ac-auto-start'));
+                await startActivityCheck(client, channel, true);
+            }
+        } catch (e) {
+            client.logger?.error?.(localize('staff-management-system', 'log-ac-start-fail', { error: e.message }));
         }
     });
+    if (!scheduled) {
+        client.logger?.error?.(localize('staff-management-system', 'log-ac-cron-invalid', { cron: cronString }));
+    }
 }
 
 function canManageChecks(client, member) {
@@ -772,9 +825,10 @@ async function handleToggleReminderButton(client, interaction, acIdRaw) {
         await scheduleActivityCheckJobs(client, check);
     }
 
+    if (typeof interaction.deferUpdate === 'function') await interaction.deferUpdate();
     const guild = client.guilds.cache.get(client.guildID) || interaction.guild;
     const payload = await buildActivityCheckViewPayload(client, guild, check);
-    return interaction.update(payload);
+    return typeof interaction.deferUpdate === 'function' ? interaction.editReply(payload) : interaction.update(payload);
 }
 
 async function handleActivityCheckEnd(client, interaction) {
@@ -810,15 +864,27 @@ async function handleActivityCheckEnd(client, interaction) {
 }
 
 async function handleViewRespondentsButton(client, interaction, acIdRaw) {
+    const config = getConfig(client, 'activity-checks') || {};
+    if (config.showViewRespondentsButton === false) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-perm'), flags: MessageFlags.Ephemeral });
+    }
+    if (!interaction.member || !checkStaffPermissions(interaction.member, getConfig(client, 'configuration'), 'staff')) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-perm'), flags: MessageFlags.Ephemeral });
+    }
+    if (typeof interaction.deferReply === 'function') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    }
+    const replyFn = typeof interaction.deferReply === 'function'
+        ? (p) => interaction.editReply(p)
+        : (p) => interaction.reply({ ...p, flags: MessageFlags.Ephemeral });
     const acId = parseInt(acIdRaw, 10);
     const ActivityCheck = client.models['staff-management-system']['ActivityCheck'];
     const ActivityCheckResponse = client.models['staff-management-system']['ActivityCheckResponse'];
 
     const check = Number.isInteger(acId) && acId > 0 ? await ActivityCheck.findByPk(acId) : null;
     if (!check) {
-        return interaction.reply({
-            content: localize('staff-management-system', 'err-ac-not-found', { id: acIdRaw }),
-            flags: MessageFlags.Ephemeral
+        return replyFn({
+            content: localize('staff-management-system', 'err-ac-not-found', { id: acIdRaw })
         });
     }
 
@@ -873,9 +939,8 @@ async function handleViewRespondentsButton(client, interaction, acIdRaw) {
         .addFields(...fields)
     );
 
-    return interaction.reply({
+    return replyFn({
         embeds: [embed.toJSON()],
-        flags: MessageFlags.Ephemeral,
         allowedMentions: { parse: [] }
     });
 }
@@ -1238,6 +1303,18 @@ function buildAcAnalysis(check, endedChecksWithData, guildId, options = {}) {
 }
 
 async function handleAcAnalysisButton(client, interaction, acIdRaw) {
+    if (!interaction.member || !canManageChecks(client, interaction.member)) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-gen-no-perm'),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+    const deferred = typeof interaction.deferReply === 'function';
+    if (deferred) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const replyFn = deferred
+        ? (p) => interaction.editReply(p)
+        : (p) => interaction.reply({ ...p, flags: MessageFlags.Ephemeral });
+
     const acId = parseInt(acIdRaw, 10);
     const ActivityCheck = client.models['staff-management-system']['ActivityCheck'];
     const ActivityCheckResponse = client.models['staff-management-system']['ActivityCheckResponse'];
@@ -1245,15 +1322,13 @@ async function handleAcAnalysisButton(client, interaction, acIdRaw) {
     const check = Number.isInteger(acId) && acId > 0 ? await ActivityCheck.findByPk(acId) : null;
 
     if (!check) {
-        return interaction.reply({
-            content: localize('staff-management-system', 'err-ac-not-found', { id: acIdRaw }),
-            flags: MessageFlags.Ephemeral
+        return replyFn({
+            content: localize('staff-management-system', 'err-ac-not-found', { id: acIdRaw })
         });
     }
     if (!hasSnapshotData(check)) {
-        return interaction.reply({
-            content: localize('staff-management-system', 'err-ac-analysis-na'),
-            flags: MessageFlags.Ephemeral
+        return replyFn({
+            content: localize('staff-management-system', 'err-ac-analysis-na')
         });
     }
 
@@ -1337,9 +1412,8 @@ async function handleAcAnalysisButton(client, interaction, acIdRaw) {
         .addFields(...fields)
     );
 
-    return interaction.reply({
+    return replyFn({
         embeds: [embed.toJSON()],
-        flags: MessageFlags.Ephemeral,
         allowedMentions: { parse: [] }
     });
 }

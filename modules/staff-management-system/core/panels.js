@@ -13,6 +13,7 @@ const {
     ButtonStyle
 } = require('discord.js');
 const { Op } = require('sequelize');
+const schedule = require('node-schedule');
 const { dateToDiscordTimestamp } = require('../../../src/functions/helpers');
 const { localize } = require('../../../src/functions/localize');
 const {
@@ -25,6 +26,23 @@ const {
 } = require('./localHelpers');
 
 // ---------- User Panel ----------
+function capPanelText(str, max = 500) {
+    const s = String(str ?? '');
+    return s.length > max ? `${s.slice(0, max - 3)}...` : s;
+}
+
+function clampPanelPage(page, count) {
+    const totalPages = count > 3 ? 1 + Math.ceil((count - 3) / 5) : 1;
+    const safePage = Math.max(1, Math.min(parseInt(page, 10) || 1, totalPages));
+    const limit = safePage === 1 ? 3 : 5;
+    const offset = safePage === 1 ? 0 : 3 + ((safePage - 2) * 5);
+    return { safePage, totalPages, limit, offset };
+}
+
+function capPanelDesc(desc, max = 4090) {
+    return desc.length > max ? `${desc.slice(0, max - 3)}...` : desc;
+}
+
 async function generatePanelSubpage(client, targetUser, type, page) {
     if (type === 'infractions') return await generatePanelInfractions(client, targetUser, page);
     if (type === 'promotions') return await generatePanelPromotions(client, targetUser, page);
@@ -101,15 +119,11 @@ async function generatePanelInfractions(client, targetUser, page = 1) {
     });
     const count = allInfractions.length;
 
-    let totalPages = 1;
-    if (count > 3) totalPages = 1 + Math.ceil((count - 3) / 5);
-
-    const limit = page === 1 ? 3 : 5;
-    const offset = page === 1 ? 0 : 3 + ((page - 2) * 5);
+    const { safePage, totalPages, limit, offset } = clampPanelPage(page, count);
 
     const typeCounts = {};
     allInfractions.forEach(inf => { typeCounts[inf.type] = (typeCounts[inf.type] || 0) + 1; });
-    const typeStrings = Object.entries(typeCounts).map(([type, qty]) => `${type}: **${qty}**`).join('\n');
+    const typeStrings = Object.entries(typeCounts).map(([type, qty]) => `${capPanelText(type, 80)}: **${qty}**`).join('\n');
 
     const embed = applyFooter(client, new EmbedBuilder()
         .setTitle(localize('staff-management-system', 'p-inf-title', { username: targetUser.username }))
@@ -118,7 +132,7 @@ async function generatePanelInfractions(client, targetUser, page = 1) {
     );
 
     let desc = localize('staff-management-system', 'p-inf-desc', {
-        count: count, types: typeStrings || localize('staff-management-system', 'info-none')
+        count: count, types: capPanelText(typeStrings, 600) || localize('staff-management-system', 'info-none')
     });
 
     const rows = await Infraction.findAll({
@@ -134,21 +148,21 @@ async function generatePanelInfractions(client, targetUser, page = 1) {
         desc = desc + rows.map(r => {
             const statusIcon = r.active ? '🔴' : localize('staff-management-system', 'icon-voided');
             const expiry = r.expiresAt ? `\n**${localize('staff-management-system', 'label-exp')}:** ${dateToDiscordTimestamp(r.expiresAt, 'R')}` : '';
-            return `**${statusIcon} ${localize('staff-management-system', 'label-case')} #${r.caseId} - ${r.type}**\n**${localize('staff-management-system', 'label-date')}:** ${dateToDiscordTimestamp(r.createdAt, 'f')}\n**${localize('staff-management-system', 'general-rsn')}:** ${r.reason}${expiry}`;
+            return `**${statusIcon} ${localize('staff-management-system', 'label-case')} #${r.caseId} - ${capPanelText(r.type, 80)}**\n**${localize('staff-management-system', 'label-date')}:** ${dateToDiscordTimestamp(r.createdAt, 'f')}\n**${localize('staff-management-system', 'general-rsn')}:** ${capPanelText(r.reason, 450)}${expiry}`;
         }).join('\n\n');
     }
 
-    embed.setDescription(desc);
-    embed.addFields({ name: '\u200b', value: localize('staff-management-system', 'page-count', { page, total: totalPages }) });
+    embed.setDescription(capPanelDesc(desc));
+    embed.addFields({ name: '\u200b', value: localize('staff-management-system', 'page-count', { page: safePage, total: totalPages }) });
 
     const menu = ActionRowBuilder.from((await generateUserPanel(client, targetUser)).components[0]);
     menu.components[0].options.find(opt => opt.data.value === 'infractions').data.default = true;
 
     const paginationRow = buildPaginationRow(
-        `staff-mgmt_panel-inf_${targetUser.id}_${page - 1}`,
+        `staff-mgmt_panel-inf_${targetUser.id}_${safePage - 1}`,
         'panel_inf_count',
-        `staff-mgmt_panel-inf_${targetUser.id}_${page + 1}`,
-        page,
+        `staff-mgmt_panel-inf_${targetUser.id}_${safePage + 1}`,
+        safePage,
         totalPages
     );
 
@@ -165,15 +179,7 @@ async function generatePanelPromotions(client, targetUser, page = 1) {
         where: {userId: targetUser.id}
     });
 
-    let totalPages = 1;
-    if (count > 3) totalPages = 1 + Math.ceil((count - 3) / 5);
-
-    const limit = page === 1
-        ? 3
-        : 5;
-    const offset = page === 1
-        ? 0
-        : 3 + ((page - 2) * 5);
+    const { safePage, totalPages, limit, offset } = clampPanelPage(page, count);
 
     const embed = applyFooter(client, new EmbedBuilder()
         .setTitle(localize('staff-management-system', 'p-prom-title', {
@@ -196,21 +202,21 @@ async function generatePanelPromotions(client, targetUser, page = 1) {
     } else {
         desc = desc + rows.map(r => {
             const statusBadge = r.status && r.status !== 'APPROVED' ? ` **[${formatStatusLabel(r.status)}]**\n` : '';
-            return `${statusBadge}**${localize('staff-management-system', 'label-role')}:** <@&${r.newRole}>\n**${localize('staff-management-system', 'label-prom-by')}:** <@${r.issuerId}>\n**${localize('staff-management-system', 'label-date')}:** ${dateToDiscordTimestamp(r.createdAt, 'R')}\n**${localize('staff-management-system', 'general-rsn')}:** ${r.reason}`;
+            return `${statusBadge}**${localize('staff-management-system', 'label-role')}:** <@&${r.newRole}>\n**${localize('staff-management-system', 'label-prom-by')}:** <@${r.issuerId}>\n**${localize('staff-management-system', 'label-date')}:** ${dateToDiscordTimestamp(r.createdAt, 'R')}\n**${localize('staff-management-system', 'general-rsn')}:** ${capPanelText(r.reason, 450)}`;
         }).join('\n\n');
     }
 
-    embed.setDescription(desc);
-    embed.addFields({ name: '\u200b', value: localize('staff-management-system', 'page-count', { page, total: totalPages }) });
+    embed.setDescription(capPanelDesc(desc));
+    embed.addFields({ name: '\u200b', value: localize('staff-management-system', 'page-count', { page: safePage, total: totalPages }) });
 
     const menu = ActionRowBuilder.from((await generateUserPanel(client, targetUser)).components[0]);
     menu.components[0].options.find(opt => opt.data.value === 'promotions').data.default = true;
 
     const paginationRow = buildPaginationRow(
-        `staff-mgmt_panel-prom_${targetUser.id}_${page - 1}`,
+        `staff-mgmt_panel-prom_${targetUser.id}_${safePage - 1}`,
         'panel_prom_count',
-        `staff-mgmt_panel-prom_${targetUser.id}_${page + 1}`,
-        page,
+        `staff-mgmt_panel-prom_${targetUser.id}_${safePage + 1}`,
+        safePage,
         totalPages
     );
 
@@ -228,11 +234,7 @@ async function generatePanelReviews(client, targetUser, page = 1) {
     });
     const count = allReviews.length;
 
-    let totalPages = 1;
-    if (count > 3) totalPages = 1 + Math.ceil((count - 3) / 5);
-
-    const limit = page === 1 ? 3 : 5;
-    const offset = page === 1 ? 0 : 3 + ((page - 2) * 5);
+    const { safePage, totalPages, limit, offset } = clampPanelPage(page, count);
 
     const avg = count
         ? (allReviews.reduce((a, b) => a + b.stars, 0) / count).toFixed(1)
@@ -255,13 +257,13 @@ async function generatePanelReviews(client, targetUser, page = 1) {
         offset
     });
     if (rows.length === 0) desc = desc + localize('staff-management-system', 'p-no-hist');
-    else desc = desc + rows.map(r => `**${'⭐'.repeat(r.stars)}** ${localize('staff-management-system', 'label-by')} <@${r.authorId}>\n"${r.comment}"`).join('\n\n');
+    else desc = desc + rows.map(r => `**${'⭐'.repeat(Math.max(1, Math.min(5, r.stars || 1)))}** ${localize('staff-management-system', 'label-by')} <@${r.authorId}>\n"${capPanelText(r.comment, 450)}"`).join('\n\n');
 
-    embed.setDescription(desc);
+    embed.setDescription(capPanelDesc(desc));
     embed.addFields({
         name: '\u200b',
         value: localize('staff-management-system', 'page-count', {
-            page, total: totalPages
+            page: safePage, total: totalPages
         })
     });
 
@@ -269,10 +271,10 @@ async function generatePanelReviews(client, targetUser, page = 1) {
     menu.components[0].options.find(opt => opt.data.value === 'reviews').data.default = true;
 
     const paginationRow = buildPaginationRow(
-        `staff-mgmt_panel-rev_${targetUser.id}_${page - 1}`,
+        `staff-mgmt_panel-rev_${targetUser.id}_${safePage - 1}`,
         'panel_rev_count',
-        `staff-mgmt_panel-rev_${targetUser.id}_${page + 1}`,
-        page,
+        `staff-mgmt_panel-rev_${targetUser.id}_${safePage + 1}`,
+        safePage,
         totalPages
     );
 
@@ -286,20 +288,18 @@ async function generatePanelReviews(client, targetUser, page = 1) {
 async function generatePanelStatus(client, targetUser, page = 1) {
     const LoaRequest = client.models['staff-management-system']['LoaRequest'];
     const allStatuses = await LoaRequest.findAll({
-        where: {userId: targetUser.id}
+        where: {userId: targetUser.id},
+        order: [['createdAt', 'DESC']]
     });
     const count = allStatuses.length;
 
-    let totalPages = 1;
-    if (count > 3) totalPages = 1 + Math.ceil((count - 3) / 5);
-    const limit = page === 1
-        ? 3
-        : 5;
-    const offset = page === 1
-        ? 0
-        : 3 + ((page - 2) * 5);
+    const { safePage, totalPages, limit, offset } = clampPanelPage(page, count);
 
-    const activeStatus = allStatuses.find(s => ['ACTIVE', 'SCHEDULED', 'PENDING', 'APPROVED'].includes(s.status) && new Date(s.endDate) > new Date());
+    const statusPriority = ['ACTIVE', 'SCHEDULED', 'PENDING', 'APPROVED'];
+    const now = new Date();
+    const activeStatus = statusPriority
+        .map(st => allStatuses.find(s => s.status === st && new Date(s.endDate) > now))
+        .find(Boolean) || null;
     let activeText = localize('staff-management-system', 'info-none');
     if (activeStatus) {
         activeText = `**${activeStatus.type}** (${formatStatusLabel(activeStatus.status)})\n${localize('staff-management-system', 'label-end')}: ${dateToDiscordTimestamp(activeStatus.endDate, 'R')}`;
@@ -337,20 +337,20 @@ async function generatePanelStatus(client, targetUser, page = 1) {
             PENDING: '🕐'
         };
         desc = desc + rows.map(r => {
-            const noteText = r.note && String(r.note).trim() ? String(r.note).trim() : localize('staff-management-system', 'label-na');
+            const noteText = r.note && String(r.note).trim() ? capPanelText(String(r.note).trim(), 250) : localize('staff-management-system', 'label-na');
             return `**${icons[r.status] || '❓'} ${r.type} - ${formatStatusLabel(r.status)}**\n` +
                 `**${localize('staff-management-system', 'general-start')}:** ${dateToDiscordTimestamp(r.startDate, 'D')}\n` +
                 `**${localize('staff-management-system', 'general-end')}:** ${dateToDiscordTimestamp(r.endDate, 'D')}\n` +
-                `**${localize('staff-management-system', 'general-rsn')}:** ${r.reason}\n` +
+                `**${localize('staff-management-system', 'general-rsn')}:** ${capPanelText(r.reason, 300)}\n` +
                 `**${localize('staff-management-system', 'label-note')}:** ${noteText}`;
         }).join('\n\n');
     }
 
-    embed.setDescription(desc);
+    embed.setDescription(capPanelDesc(desc));
     embed.addFields({
         name: '\u200b',
         value: localize('staff-management-system', 'page-count', {
-            page,
+            page: safePage,
             total: totalPages
         })
     });
@@ -359,10 +359,10 @@ async function generatePanelStatus(client, targetUser, page = 1) {
     menu.components[0].options.find(opt => opt.data.value === 'status').data.default = true;
 
     const paginationRow = buildPaginationRow(
-        `staff-mgmt_panel-stat_${targetUser.id}_${page - 1}`,
+        `staff-mgmt_panel-stat_${targetUser.id}_${safePage - 1}`,
         'panel_stat_count',
-        `staff-mgmt_panel-stat_${targetUser.id}_${page + 1}`,
-        page,
+        `staff-mgmt_panel-stat_${targetUser.id}_${safePage + 1}`,
+        safePage,
         totalPages
     );
 
@@ -419,14 +419,7 @@ async function generatePanelActivity(client, targetUser, page = 1) {
     const historyRows = recentChecks.filter(check => respondedCheckIds.has(check.id));
 
     const count = historyRows.length;
-    let totalPages = 1;
-    if (count > 3) totalPages = 1 + Math.ceil((count - 3) / 5);
-    const limit = page === 1
-        ? 3
-        : 5;
-    const offset = page === 1
-        ? 0
-        : 3 + ((page - 2) * 5);
+    const { safePage, totalPages, limit, offset } = clampPanelPage(page, count);
     const paginatedRows = historyRows.slice(offset, offset + limit);
 
     const embed = applyFooter(client, new EmbedBuilder()
@@ -448,20 +441,20 @@ async function generatePanelActivity(client, targetUser, page = 1) {
         ).join('\n\n');
     }
 
-    embed.setDescription(desc);
+    embed.setDescription(capPanelDesc(desc));
     embed.addFields({
         name: '\u200b',
-        value: localize('staff-management-system', 'page-count', { page, total: totalPages })
+        value: localize('staff-management-system', 'page-count', { page: safePage, total: totalPages })
     });
 
     const menu = ActionRowBuilder.from((await generateUserPanel(client, targetUser)).components[0]);
     menu.components[0].options.find(opt => opt.data.value === 'activity').data.default = true;
 
     const paginationRow = buildPaginationRow(
-        `staff-mgmt_panel-act_${targetUser.id}_${page - 1}`,
+        `staff-mgmt_panel-act_${targetUser.id}_${safePage - 1}`,
         'panel_act_count',
-        `staff-mgmt_panel-act_${targetUser.id}_${page + 1}`,
-        page,
+        `staff-mgmt_panel-act_${targetUser.id}_${safePage + 1}`,
+        safePage,
         totalPages
     );
 
@@ -521,8 +514,15 @@ async function generatePanelShifts(client, targetUser) {
             if (bestQuota) {
                 const timeframe = config.quotaTimeframe || 'Weekly';
                 const cutoff = new Date();
-                if (timeframe === 'Weekly') cutoff.setDate(cutoff.getDate() - 7);
-                else cutoff.setMonth(cutoff.getMonth() - 1);
+                if (timeframe === 'Weekly') {
+                    cutoff.setDate(cutoff.getDate() - 7);
+                } else {
+                    const day = cutoff.getDate();
+                    cutoff.setDate(1);
+                    cutoff.setMonth(cutoff.getMonth() - 1);
+                    const lastDay = new Date(cutoff.getFullYear(), cutoff.getMonth() + 1, 0).getDate();
+                    cutoff.setDate(Math.min(day, lastDay));
+                }
 
                 const recentShifts = await Shift.findAll({
                     where: {
@@ -650,59 +650,152 @@ async function isUserSuspended(client, targetId) {
 
 async function executeDataDeletion(client, targetId, dataType) {
     const models = client.models['staff-management-system'];
+    const guild = client.guilds?.cache?.get?.(client.guildID) || null;
+    const dutyMod = require('./duty');
+    const statusMod = require('./staffStatus');
 
-    if (['del_infractions', 'del_all'].includes(dataType)) {
-        if (await isUserSuspended(client, targetId)) {
-            const err = new Error('Cannot delete infractions or all data while user is suspended');
-            err.code = 'USER_SUSPENDED';
-            throw err;
+    const runDeletion = async () => {
+        if (['del_infractions', 'del_all'].includes(dataType)) {
+            if (await isUserSuspended(client, targetId)) {
+                const err = new Error('Cannot delete infractions or all data while user is suspended');
+                err.code = 'USER_SUSPENDED';
+                throw err;
+            }
+            await models.Infraction.destroy({
+                where: { userId: targetId }
+            });
         }
-        await models.Infraction.destroy({
-            where: { userId: targetId }
-        });
-    }
 
-    if (['del_promotions', 'del_all'].includes(dataType)) {
-        await models.Promotion.destroy({
-            where: { userId: targetId }
-        });
-    }
+        if (['del_promotions', 'del_all'].includes(dataType)) {
+            await models.Promotion.destroy({
+                where: { userId: targetId }
+            });
+        }
 
-    if (['del_reviews', 'del_all'].includes(dataType)) {
-        await models.StaffReview.destroy({
-            where: { targetId }
-        });
-    }
+        if (['del_reviews', 'del_all'].includes(dataType)) {
+            await models.StaffReview.destroy({
+                where: { targetId }
+            });
+        }
 
-    const profileUpdates = {};
-    if (['del_shifts', 'del_all'].includes(dataType)) {
-        profileUpdates.onDuty = false;
-        profileUpdates.onBreak = false;
-        profileUpdates.breakStartTime = null;
-        profileUpdates.lastClockIn = null;
-    }
+        const profileUpdates = {};
+        const rolesToRemove = [];
+        let shouldUpdateDutyBoards = false;
+        let shouldUpdateStatusBoards = false;
 
-    if (['del_status', 'del_all'].includes(dataType)) {
-        profileUpdates.activityStatus = null;
-    }
+        if (['del_shifts', 'del_all'].includes(dataType)) {
+            if (models.StaffShift) {
+                if (typeof models.StaffShift.findAll === 'function') {
+                    const openShifts = await models.StaffShift.findAll({
+                        where: { userId: targetId, endTime: null }
+                    }).catch(() => []);
+                    for (const s of openShifts) {
+                        if (!s?.id) continue;
+                        if (typeof dutyMod.cancelShiftTimers === 'function') {
+                            dutyMod.cancelShiftTimers(s.id);
+                        } else {
+                            for (const kind of ['checkin', 'autoend', 'brkwarn', 'brkend']) {
+                                const job = schedule.scheduledJobs[`staff-mgmt-shift-${kind}-${s.id}`];
+                                if (job) job.cancel();
+                            }
+                        }
+                        if (typeof dutyMod.deleteDutyMeta === 'function') {
+                            await dutyMod.deleteDutyMeta(client, `checkin_anchor:${s.id}`);
+                        } else if (models.DutyMeta?.destroy) {
+                            await models.DutyMeta.destroy({ where: { key: `checkin_anchor:${s.id}` } }).catch(() => {});
+                        } else if (models.DutyMeta?.upsert) {
+                            await models.DutyMeta.upsert({ key: `checkin_anchor:${s.id}`, value: null }).catch(() => {});
+                        }
+                    }
+                }
+                if (typeof models.StaffShift.destroy === 'function') {
+                    await models.StaffShift.destroy({ where: { userId: targetId } });
+                }
+            }
+            const shiftsCfg = getConfig(client, 'shifts') || {};
+            if (shiftsCfg.onDutyRole) rolesToRemove.push(shiftsCfg.onDutyRole);
+            profileUpdates.onDuty = false;
+            profileUpdates.onBreak = false;
+            profileUpdates.breakStartTime = null;
+            profileUpdates.lastClockIn = null;
+            shouldUpdateDutyBoards = true;
+        }
 
-    if (dataType === 'del_all') {
-        profileUpdates.customNickname = null;
-        profileUpdates.customIntro = null;
-        profileUpdates.isSuspended = false;
-        profileUpdates.suspendedRoles = null;
-    }
+        if (['del_status', 'del_all'].includes(dataType)) {
+            if (models.LoaRequest) {
+                if (typeof models.LoaRequest.findAll === 'function') {
+                    const requests = await models.LoaRequest.findAll({
+                        where: { userId: targetId }
+                    }).catch(() => []);
+                    for (const req of requests) {
+                        if (req?.id && typeof statusMod.cancelStatusJobs === 'function') {
+                            statusMod.cancelStatusJobs(req.id);
+                        }
+                    }
+                }
+                if (typeof models.LoaRequest.destroy === 'function') {
+                    await models.LoaRequest.destroy({ where: { userId: targetId } });
+                }
+            }
+            const statusCfg = getConfig(client, 'status') || {};
+            if (statusCfg.loaRole) rolesToRemove.push(statusCfg.loaRole);
+            if (statusCfg.raRole) rolesToRemove.push(statusCfg.raRole);
+            profileUpdates.activityStatus = null;
+            shouldUpdateStatusBoards = true;
+        }
 
-    if (Object.keys(profileUpdates).length > 0) {
-        const profile = await models.StaffProfile.findByPk(targetId);
-        if (profile) await profile.update(profileUpdates);
-    }
+        if (dataType === 'del_all') {
+            profileUpdates.customNickname = null;
+            profileUpdates.customIntro = null;
+            profileUpdates.isSuspended = false;
+            profileUpdates.suspendedRoles = null;
+            profileUpdates.isReviewBlocked = false;
+            profileUpdates.reviewBlockReason = null;
+            profileUpdates.reviewBlockedBy = null;
+            profileUpdates.reviewDmsEnabled = true;
+            profileUpdates.points = 0;
+        }
 
-    if (['del_activity', 'del_all'].includes(dataType)) {
-        await models.ActivityCheckResponse.destroy({
-            where: { userId: targetId }
-        });
+        if (Object.keys(profileUpdates).length > 0) {
+            const profile = await models.StaffProfile.findByPk(targetId);
+            if (profile) await profile.update(profileUpdates);
+        }
+
+        if (['del_activity', 'del_all'].includes(dataType)) {
+            await models.ActivityCheckResponse.destroy({
+                where: { userId: targetId }
+            });
+        }
+
+        if (guild && rolesToRemove.length > 0) {
+            const member = await fetchMember(guild, targetId);
+            if (member) {
+                const uniqueRoles = [...new Set(rolesToRemove)].filter(id => member.roles?.cache?.has?.(id));
+                for (const roleId of uniqueRoles) {
+                    await member.roles.remove(roleId).catch(e => {
+                        client.logger?.warn?.(localize('staff-management-system', 'log-duty-role-fail', {
+                            action: 'remove',
+                            user: targetId,
+                            error: e?.message || String(e)
+                        }));
+                    });
+                }
+            }
+        }
+
+        if (shouldUpdateDutyBoards && typeof dutyMod.scheduleLiveBoardUpdate === 'function') {
+            dutyMod.scheduleLiveBoardUpdate(client, 'DUTY_PANEL');
+            dutyMod.scheduleLiveBoardUpdate(client, 'DUTY_LEADERBOARD');
+        }
+        if (shouldUpdateStatusBoards && typeof statusMod.updateAllStatusBoards === 'function') {
+            await statusMod.updateAllStatusBoards(client).catch(() => {});
+        }
+    };
+
+    if (typeof dutyMod.runWithUserLock === 'function' && ['del_shifts', 'del_all'].includes(dataType)) {
+        return dutyMod.runWithUserLock(targetId, runDeletion);
     }
+    return runDeletion();
 }
 
 const DELETION_COOLDOWN_INDIVIDUAL_MS = 24 * 60 * 60 * 1000;

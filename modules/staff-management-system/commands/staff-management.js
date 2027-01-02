@@ -252,7 +252,8 @@ module.exports.config = {
                                 type: 'STRING',
                                 name: 'reason',
                                 description: localize('staff-management-system', 'cmd-desc-issue-reason'),
-                                required: true
+                                required: true,
+                                maxLength: 1000
                             },
                             {
                                 type: 'STRING',
@@ -283,7 +284,8 @@ module.exports.config = {
                                 type: 'STRING',
                                 name: 'reason',
                                 description: localize('staff-management-system', 'cmd-desc-suspend-reason'),
-                                required: true
+                                required: true,
+                                maxLength: 1000
                             }
                         ]
                     }] : []),
@@ -344,7 +346,8 @@ module.exports.config = {
                                 type: 'STRING',
                                 name: 'reason',
                                 description: localize('staff-management-system', 'cmd-desc-promote-reason'),
-                                required: true
+                                required: true,
+                                maxLength: 1000
                             },
                             {
                                 type: 'CHANNEL',
@@ -438,7 +441,8 @@ module.exports.config = {
                             type: 'STRING',
                             name: 'comment',
                             description: localize('staff-management-system', 'cmd-desc-review-submit-comment'),
-                            required: true
+                            required: true,
+                            maxLength: 1000
                         }
                     ]
                 },
@@ -486,7 +490,8 @@ module.exports.config = {
                             type: 'STRING',
                             name: 'reason',
                             description: localize('staff-management-system', 'cmd-desc-review-delete-reason'),
-                            required: false
+                            required: false,
+                            maxLength: 1000
                         }
                     ]
                 });
@@ -533,13 +538,15 @@ module.exports.config = {
                             type: 'STRING',
                             name: 'reason',
                             description: localize('staff-management-system', 'cmd-desc-ar-reason'),
-                            required: false
+                            required: false,
+                            maxLength: 500
                         },
                         {
                             type: 'INTEGER',
                             name: 'duration',
                             description: localize('staff-management-system', 'cmd-desc-ar-duration'),
-                            required: false
+                            required: false,
+                            minValue: 0
                         }
                     ]
                 },

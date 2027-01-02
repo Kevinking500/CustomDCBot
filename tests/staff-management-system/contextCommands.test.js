@@ -146,6 +146,8 @@ describe('Issue Infraction modal handler', () => {
                 getStringSelectValues: () => ['Warning'],
                 getTextInputValue: (k) => (k === 'reason' ? 'bad' : '7d')
             },
+            deferReply: jest.fn().mockResolvedValue(),
+            editReply: jest.fn().mockResolvedValue(),
             reply: jest.fn()
         };
         await actions.handleInfractionModal(interaction.client, interaction, 'target');
@@ -201,6 +203,8 @@ describe('Promote User select handler', () => {
             },
             roles: {first: () => role},
             values: ['r1'],
+            deferReply: jest.fn().mockResolvedValue(),
+            editReply: jest.fn().mockResolvedValue(),
             reply: jest.fn()
         };
         await actions.handlePromoteSelect(interaction.client, interaction, 'target');
@@ -228,6 +232,8 @@ describe('Submit Review modal handler', () => {
         const interaction = {
             client: makeClient(),
             fields: {getTextInputValue: (k) => (k === 'stars' ? '4' : 'great work')},
+            deferReply: jest.fn().mockResolvedValue(),
+            editReply: jest.fn().mockResolvedValue(),
             reply: jest.fn()
         };
         await actions.handleReviewModal(interaction.client, interaction, 'target');

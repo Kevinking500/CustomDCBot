@@ -77,6 +77,8 @@ const {
 } = require('../core/antiRaid');
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, EmbedBuilder, MessageFlags, ModalBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
 
+const activeDeletions = new Set();
+
 /**
  * Rejects (ephemeral) when the invoker is neither a supervisor nor the record owner
  * @param {Object} client Client
@@ -166,6 +168,10 @@ module.exports.run = async (client, interaction) => {
                 await interaction.deferUpdate();
                 return await dutyHandlers.handleServerTransferSelect(client, interaction);
             }
+            if (interaction.isStringSelectMenu() && dutyAction === 'srv-recover-select') {
+                await interaction.deferUpdate();
+                return await dutyHandlers.handleServerRecoverSelect(client, interaction);
+            }
             if (interaction.isStringSelectMenu() && dutyAction === 'admin-select') {
                 return await dutyHandlers.handleDutyAdminSelect(client, interaction);
             }
@@ -213,6 +219,7 @@ module.exports.run = async (client, interaction) => {
             if (dutyAction === 'srv-wipe')                return await dutyHandlers.handleServerWipeModal(client, interaction);
             if (dutyAction === 'srv-wipe-submit')         return await dutyHandlers.handleServerWipeSubmit(client, interaction);
             if (dutyAction === 'srv-recover')             return await dutyHandlers.handleServerRecoverConfirm(client, interaction);
+            if (dutyAction === 'srv-recover-select')      return await dutyHandlers.handleServerRecoverSelect(client, interaction);
             if (dutyAction === 'srv-recover-confirm')     return await dutyHandlers.handleServerRecoverExecute(client, interaction);
             return;
         }
@@ -227,7 +234,7 @@ module.exports.run = async (client, interaction) => {
                 flags: MessageFlags.Ephemeral
             });
 
-            const payload = await generateReviewHistoryResponse(client, targetUser, parseInt(parts[3], 10));
+            const payload = await generateReviewHistoryResponse(client, targetUser, Math.max(1, parseInt(parts[3], 10) || 1));
             if (payload.content) return interaction.followUp({ ...payload, flags: MessageFlags.Ephemeral });
             return interaction.editReply(payload);
         }
@@ -260,7 +267,7 @@ module.exports.run = async (client, interaction) => {
                 flags: MessageFlags.Ephemeral
             });
 
-            const payload = await generatePromotionHistoryResponse(client, targetUser, parseInt(parts[3], 10));
+            const payload = await generatePromotionHistoryResponse(client, targetUser, Math.max(1, parseInt(parts[3], 10) || 1));
             if (payload.content) return interaction.followUp({ ...payload, flags: MessageFlags.Ephemeral });
             return interaction.editReply(payload);
         }
@@ -275,7 +282,7 @@ module.exports.run = async (client, interaction) => {
                 flags: MessageFlags.Ephemeral
             });
 
-            const payload = await generateInfractionHistoryResponse(client, targetUser, parseInt(parts[3], 10));
+            const payload = await generateInfractionHistoryResponse(client, targetUser, Math.max(1, parseInt(parts[3], 10) || 1));
             if (payload.content) return interaction.followUp({ ...payload, flags: MessageFlags.Ephemeral });
             return interaction.editReply(payload);
         }
@@ -284,6 +291,13 @@ module.exports.run = async (client, interaction) => {
         if (interaction.customId.startsWith('staff-mgmt_panel-menu_')) {
             const targetId = interaction.customId.split('_')[2];
             if (await rejectUnlessMayView(client, interaction, targetId)) return;
+            const selection = interaction.values[0];
+            if (selection === 'deletion' && !checkStaffPermissions(interaction.member, getConfig(client, 'configuration'), 'management')) {
+                return interaction.reply({
+                    content: localize('staff-management-system', 'del-no-perm'),
+                    flags: MessageFlags.Ephemeral
+                });
+            }
             await interaction.deferUpdate();
             const targetUser = await fetchUser(client, targetId);
             if (!targetUser) return interaction.followUp({
@@ -291,7 +305,6 @@ module.exports.run = async (client, interaction) => {
                 flags: MessageFlags.Ephemeral
             });
 
-            const selection = interaction.values[0];
             let payload;
             if (selection === 'overview') payload = await generateUserPanel(client, targetUser);
             else if (selection === 'infractions') payload = await generatePanelInfractions(client, targetUser, 1);
@@ -302,6 +315,12 @@ module.exports.run = async (client, interaction) => {
             else if (selection === 'shifts') payload = await generatePanelShifts(client, targetUser);
             else if (selection === 'deletion') payload = await generatePanelDeletion(client, targetUser);
 
+            if (!payload) {
+                return interaction.followUp({
+                    content: localize('staff-management-system', 'err-gen-no-perm'),
+                    flags: MessageFlags.Ephemeral
+                });
+            }
             return interaction.editReply(payload);
         }
 
@@ -311,14 +330,23 @@ module.exports.run = async (client, interaction) => {
             const selection = interaction.values[0];
 
             if (selection === 'back') {
+                if (await rejectUnlessMayView(client, interaction, targetId)) return;
+                await interaction.deferUpdate();
                 const targetUser = await fetchUser(client, targetId);
-                if (!targetUser) return interaction.reply({
+                if (!targetUser) return interaction.followUp({
                     content: localize('staff-management-system', 'err-gen-no-user'),
                     flags: MessageFlags.Ephemeral
                 });
 
                 const payload = await generateUserPanel(client, targetUser);
-                return interaction.update(payload);
+                return interaction.editReply(payload);
+            }
+
+            if (!checkStaffPermissions(interaction.member, getConfig(client, 'configuration'), 'management')) {
+                return interaction.reply({
+                    content: localize('staff-management-system', 'del-no-perm'),
+                    flags: MessageFlags.Ephemeral
+                });
             }
 
             if (['del_infractions', 'del_all'].includes(selection)) {
@@ -439,81 +467,105 @@ module.exports.run = async (client, interaction) => {
                 });
 
                 collector.on('collect', async (btnInt) => {
-                    if (!checkStaffPermissions(btnInt.member, configuration, 'management')) {
-                        return btnInt.reply({
-                            content: localize('staff-management-system', 'del-no-perm'),
-                            flags: MessageFlags.Ephemeral
-                        });
-                    }
-
-                    if (btnInt.customId.includes('cancel')) {
-                        await btnInt.update({
-                            content: localize('staff-management-system', 'succ-del-canc'),
-                            embeds: [],
-                            components: []
-                        });
-                        return;
-                    }
-
-                    if (btnInt.customId.includes('confirm')) {
-                        if (targetId === btnInt.user.id && isSelfVoidBlocked(client) && !isExemptUser(client, btnInt.guild, btnInt.user.id)) {
-                            return btnInt.update({
-                                content: localize('staff-management-system', 'err-ar-self-del-inf'),
-                                embeds: [],
-                                components: []
-                            });
-                        }
-                        if (await isUserSuspended(client, targetId)) {
-                            return btnInt.update({
-                                content: localize('staff-management-system', 'err-del-suspended'),
-                                embeds: [],
-                                components: []
-                            });
-                        }
-                        const btnCooldown = await getDeletionCooldown(client, targetId, 'del_all');
-                        if (btnCooldown) {
-                            return btnInt.update({
-                                content: localize('staff-management-system', 'err-del-cooldown', {
-                                    time: dateToDiscordTimestamp(btnCooldown, 'R')
-                                }),
-                                embeds: [],
-                                components: []
+                    try {
+                        if (btnInt._smsQuarantined || await rejectIfQuarantined(client, btnInt)) return;
+                        const latestConfig = getConfig(client, 'configuration');
+                        if (!checkStaffPermissions(btnInt.member, latestConfig, 'management')) {
+                            return btnInt.reply({
+                                content: localize('staff-management-system', 'del-no-perm'),
+                                flags: MessageFlags.Ephemeral
                             });
                         }
 
-                        const arCheck = await checkAndRecordAntiRaid(client, {
-                            interaction: btnInt,
-                            action: 'DATA_DELETION',
-                            targetId,
-                            summary: `Deleted all data (del_all) for <@${targetId}>`
-                        });
-                        if (!arCheck.allowed) {
-                            return btnInt.update({
-                                content: arCheck.message,
+                        if (btnInt.customId.includes('cancel')) {
+                            await btnInt.update({
+                                content: localize('staff-management-system', 'succ-del-canc'),
                                 embeds: [],
                                 components: []
                             });
+                            return;
                         }
 
-                        await executeDataDeletion(client, targetId, 'del_all');
-                        await setDeletionCooldown(client, targetId, 'del_all');
+                        if (btnInt.customId.includes('confirm')) {
+                            if (activeDeletions.has(targetId)) {
+                                return btnInt.update({
+                                    content: localize('staff-management-system', 'err-del-cooldown', {
+                                        time: dateToDiscordTimestamp(new Date(Date.now() + 10000), 'R')
+                                    }),
+                                    embeds: [],
+                                    components: []
+                                });
+                            }
+                            activeDeletions.add(targetId);
+                            try {
+                                if (targetId === btnInt.user.id && isSelfVoidBlocked(client) && !isExemptUser(client, btnInt.guild, btnInt.user.id)) {
+                                    return btnInt.update({
+                                        content: localize('staff-management-system', 'err-ar-self-del-inf'),
+                                        embeds: [],
+                                        components: []
+                                    });
+                                }
+                                if (await isUserSuspended(client, targetId)) {
+                                    return btnInt.update({
+                                        content: localize('staff-management-system', 'err-del-suspended'),
+                                        embeds: [],
+                                        components: []
+                                    });
+                                }
+                                const btnCooldown = await getDeletionCooldown(client, targetId, 'del_all');
+                                if (btnCooldown) {
+                                    return btnInt.update({
+                                        content: localize('staff-management-system', 'err-del-cooldown', {
+                                            time: dateToDiscordTimestamp(btnCooldown, 'R')
+                                        }),
+                                        embeds: [],
+                                        components: []
+                                    });
+                                }
 
-                        client.logger.info(localize('staff-management-system', 'log-del-all', {
-                            target: targetId,
-                            admin: btnInt.user.id
-                        }));
+                                const arCheck = await checkAndRecordAntiRaid(client, {
+                                    interaction: btnInt,
+                                    action: 'DATA_DELETION',
+                                    targetId,
+                                    summary: `Deleted all data (del_all) for <@${targetId}>`
+                                });
+                                if (!arCheck.allowed) {
+                                    return btnInt.update({
+                                        content: arCheck.message,
+                                        embeds: [],
+                                        components: []
+                                    });
+                                }
 
-                        const targetUser = await fetchUser(client, targetId);
-                        if (targetUser) {
-                            const payload = await generateUserPanel(client, targetUser);
-                            await interaction.message.edit(payload).catch(()=>{});
+                                await executeDataDeletion(client, targetId, 'del_all');
+                                await setDeletionCooldown(client, targetId, 'del_all');
+
+                                client.logger.info(localize('staff-management-system', 'log-del-all', {
+                                    target: targetId,
+                                    admin: btnInt.user.id
+                                }));
+
+                                await btnInt.update({
+                                    content: localize('staff-management-system', 'succ-del-all'),
+                                    embeds: [],
+                                    components: []
+                                });
+                            } finally {
+                                activeDeletions.delete(targetId);
+                            }
                         }
-
-                        await btnInt.update({
-                            content: localize('staff-management-system', 'succ-del-all'),
-                            embeds: [],
-                            components: []
-                        });
+                    } catch (err) {
+                        const content = err?.code === 'USER_SUSPENDED'
+                            ? localize('staff-management-system', 'err-del-suspended')
+                            : formatFriendlyDiscordError(err);
+                        if (err?.code !== 'USER_SUSPENDED') {
+                            client.logger?.error?.(localize('staff-management-system', 'log-int-error', { error: err.stack || err.message }));
+                        }
+                        if (!btnInt.replied && !btnInt.deferred) {
+                            await btnInt.reply({ content, flags: MessageFlags.Ephemeral }).catch(() => {});
+                        } else {
+                            await btnInt.followUp({ content, flags: MessageFlags.Ephemeral }).catch(() => {});
+                        }
                     }
                 });
 
@@ -529,42 +581,55 @@ module.exports.run = async (client, interaction) => {
                 return;
             }
 
-            const arCheck = await checkAndRecordAntiRaid(client, {
-                interaction,
-                action: 'DATA_DELETION',
-                targetId,
-                summary: `Deleted ${selection} data for <@${targetId}>`
-            });
-            if (!arCheck.allowed) {
-                return interaction.editReply({ content: arCheck.message });
+            if (activeDeletions.has(targetId)) {
+                return interaction.editReply({
+                    content: localize('staff-management-system', 'err-del-cooldown', {
+                        time: dateToDiscordTimestamp(new Date(Date.now() + 10000), 'R')
+                    })
+                });
             }
+            activeDeletions.add(targetId);
+            try {
+                const arCheck = await checkAndRecordAntiRaid(client, {
+                    interaction,
+                    action: 'DATA_DELETION',
+                    targetId,
+                    summary: `Deleted ${selection} data for <@${targetId}>`
+                });
+                if (!arCheck.allowed) {
+                    return interaction.editReply({ content: arCheck.message });
+                }
 
-            await executeDataDeletion(client, targetId, selection);
-            await setDeletionCooldown(client, targetId, selection);
-            client.logger.info(localize('staff-management-system', 'log-del-type', {
-                type: selection,
-                target: targetId,
-                admin: interaction.user.id
-            }));
-            const targetUser = await fetchUser(client, targetId);
-            if (targetUser) {
-                const payload = await generateUserPanel(client, targetUser);
-                await interaction.message.edit(payload).catch(()=>{});
+                await executeDataDeletion(client, targetId, selection);
+                await setDeletionCooldown(client, targetId, selection);
+                client.logger.info(localize('staff-management-system', 'log-del-type', {
+                    type: selection,
+                    target: targetId,
+                    admin: interaction.user.id
+                }));
+
+                return interaction.editReply({
+                    content: localize('staff-management-system', 'succ-del-tgt')
+                });
+            } catch (err) {
+                if (err?.code === 'USER_SUSPENDED') {
+                    return interaction.editReply({ content: localize('staff-management-system', 'err-del-suspended') });
+                }
+                throw err;
+            } finally {
+                activeDeletions.delete(targetId);
             }
-
-            return interaction.editReply({
-                content: localize('staff-management-system', 'succ-del-tgt')
-            });
         }
 
         // ----- User panel buttons -----
         if (interaction.customId.startsWith('staff-mgmt_panel-')) {
             const targetId = parts[2];
-            const page = parseInt(parts[3], 10);
+            const page = Math.max(1, parseInt(parts[3], 10) || 1);
             if (await rejectUnlessMayView(client, interaction, targetId)) return;
+            await interaction.deferUpdate();
 
             const targetUser = await fetchUser(client, targetId);
-            if (!targetUser) return interaction.reply({
+            if (!targetUser) return interaction.followUp({
                 content: localize('staff-management-system', 'err-gen-no-user'),
                 flags: MessageFlags.Ephemeral
             });
@@ -580,7 +645,7 @@ module.exports.run = async (client, interaction) => {
 
             if (fullType) {
                 const payload = await generatePanelSubpage(client, targetUser, fullType, page);
-                if (payload) return interaction.update(payload);
+                if (payload) return interaction.editReply(payload);
             }
         }
 
@@ -606,8 +671,34 @@ module.exports.run = async (client, interaction) => {
             return handleProfileSelect(client, interaction, parts[2]);
         }
         if (interaction.isModalSubmit() && action === 'profile-edit') {
-            const nickname = interaction.fields.getTextInputValue('nickname');
-            const intro = interaction.fields.getTextInputValue('intro');
+            const profConfig = getConfig(client, 'profiles');
+            if (!profConfig?.enableProfiles) {
+                return interaction.reply({
+                    content: localize('staff-management-system', 'err-prof-dis'),
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+            if (profConfig.onlyAllowStaffProfile !== false && !checkStaffPermissions(interaction.member, getConfig(client, 'configuration'), 'staff')) {
+                return interaction.reply({
+                    content: localize('staff-management-system', 'err-prof-perm'),
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+
+            const nickname = (interaction.fields.getTextInputValue('nickname') || '').trim();
+            const intro = (interaction.fields.getTextInputValue('intro') || '').trim();
+            if (nickname.length > 64) {
+                return interaction.reply({
+                    content: localize('staff-management-system', 'err-field-too-long', { field: 'Nickname', max: 64 }),
+                    flags: MessageFlags.Ephemeral
+                });
+            }
+            if (intro.length > 1000) {
+                return interaction.reply({
+                    content: localize('staff-management-system', 'err-field-too-long', { field: 'Intro', max: 1000 }),
+                    flags: MessageFlags.Ephemeral
+                });
+            }
 
             const Profile = client.models['staff-management-system']['StaffProfile'];
             await Profile.upsert({

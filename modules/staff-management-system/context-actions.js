@@ -81,6 +81,7 @@ function buildInfractionModal(client, userId) {
             .setCustomId('reason')
             .setLabel(localize('staff-management-system', 'ctx-infract-reason-label'))
             .setStyle(TextInputStyle.Paragraph)
+            .setMaxLength(1000)
             .setRequired(true)
     );
     const expiryRow = new ActionRowBuilder().addComponents(
@@ -101,14 +102,14 @@ async function handleInfractionModal(client, interaction, userId) {
         content: localize('staff-management-system', 'err-gen-no-perm'),
         flags: MessageFlags.Ephemeral
     });
-    const targetMember = await interaction.guild.members.fetch(userId).catch(() => null);
-    if (!targetMember) return interaction.reply({
-        content: localize('staff-management-system', 'err-gen-no-user'),
-        flags: MessageFlags.Ephemeral
-    });
     const type = interaction.fields.getStringSelectValues('type')[0];
     const reason = interaction.fields.getTextInputValue('reason');
     const expiry = interaction.fields.getTextInputValue('expiry');
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const targetMember = await interaction.guild.members.fetch(userId).catch(() => null);
+    if (!targetMember) return interaction.editReply({
+        content: localize('staff-management-system', 'err-gen-no-user')
+    });
     return issueInfraction(client, interaction, targetMember, type, reason, expiry || null);
 }
 
@@ -134,15 +135,15 @@ async function handlePromoteSelect(client, interaction, userId) {
         content: localize('staff-management-system', 'err-gen-no-perm'),
         flags: MessageFlags.Ephemeral
     });
-    const targetMember = await interaction.guild.members.fetch(userId).catch(() => null);
-    if (!targetMember) return interaction.reply({
-        content: localize('staff-management-system', 'err-gen-no-user'),
-        flags: MessageFlags.Ephemeral
-    });
     const role = interaction.roles.first() || interaction.guild.roles.cache.get(interaction.values[0]);
     if (!role) return interaction.reply({
         content: localize('staff-management-system', 'ctx-promote-no-role'),
         flags: MessageFlags.Ephemeral
+    });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const targetMember = await interaction.guild.members.fetch(userId).catch(() => null);
+    if (!targetMember) return interaction.editReply({
+        content: localize('staff-management-system', 'err-gen-no-user')
     });
     return promoteUser(client, withOptionsShim(interaction), targetMember, role, null);
 }
@@ -165,6 +166,7 @@ function buildReviewModal(userId) {
             .setCustomId('comment')
             .setLabel(localize('staff-management-system', 'ctx-review-comment-label'))
             .setStyle(TextInputStyle.Paragraph)
+            .setMaxLength(1000)
             .setRequired(true)
     );
     modal.addComponents(starsRow, commentRow);
@@ -172,18 +174,18 @@ function buildReviewModal(userId) {
 }
 
 async function handleReviewModal(client, interaction, userId) {
-    const targetUser = await client.users.fetch(userId).catch(() => null);
-    if (!targetUser) return interaction.reply({
-        content: localize('staff-management-system', 'err-gen-no-user'),
-        flags: MessageFlags.Ephemeral
-    });
     const starsRaw = interaction.fields.getTextInputValue('stars').trim();
-    const stars = parseInt(starsRaw, 10);
-    if (!Number.isInteger(stars) || stars < 1 || stars > 5) return interaction.reply({
+    if (!(/^[1-5]$/).test(starsRaw)) return interaction.reply({
         content: localize('staff-management-system', 'ctx-review-invalid-stars'),
         flags: MessageFlags.Ephemeral
     });
+    const stars = parseInt(starsRaw, 10);
     const comment = interaction.fields.getTextInputValue('comment');
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const targetUser = await client.users.fetch(userId).catch(() => null);
+    if (!targetUser) return interaction.editReply({
+        content: localize('staff-management-system', 'err-gen-no-user')
+    });
     return submitReview(client, interaction, targetUser, stars, comment);
 }
 

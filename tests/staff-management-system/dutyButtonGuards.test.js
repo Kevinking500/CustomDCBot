@@ -15,7 +15,7 @@
 
 const {buttonHandlers} = require('../../modules/staff-management-system/commands/duty');
 
-function makeClient(profile, {shiftConfig = {}, generalConfig = {staffRoles: ['staff']}} = {}) {
+function makeClient(profile, {shiftConfig = {enableShifts: true}, generalConfig = {staffRoles: ['staff']}} = {}) {
     return {
         configurations: {'staff-management-system': {configuration: generalConfig, shifts: shiftConfig}},
         logger: {error: jest.fn()},

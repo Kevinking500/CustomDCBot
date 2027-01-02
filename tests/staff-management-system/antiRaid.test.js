@@ -328,7 +328,8 @@ describe('Anti-raid rules & enforcement', () => {
         await checkAndRecordAntiRaid(client, { guild, actor: { id: 'atk', tag: 'atk' }, action: 'DATA_DELETION' });
 
         const alertPayload = alertSend.mock.calls[0][0];
-        expect(alertPayload.components[0].components).toHaveLength(2);
+        // Lift quarantine + per-lock unlock buttons (user + server)
+        expect(alertPayload.components[0].components).toHaveLength(3);
 
         const unqBtn = {
             guild,
@@ -341,21 +342,21 @@ describe('Anti-raid rules & enforcement', () => {
         };
         await handleAntiRaidAlertUnquarantineButton(client, unqBtn, 'atk');
         expect(await getActiveQuarantine(client, 'atk')).toBeNull();
+        // Unquarantine clears quarantine + user lock, leaving the server lock button
         expect(unqBtn.update.mock.calls[0][0].components[0].components).toHaveLength(1);
 
-        // Now unlock server lock via remaining button
-        const unlBtn = {
+        const unlServerBtn = {
             guild,
             member: owner,
             user: owner.user,
-            customId: 'staff-mgmt_ar-unl_ALL_BOTH_atk',
+            customId: 'staff-mgmt_ar-unl_DATA-DELETION_SERVER_0',
             message: { embeds: unqBtn.update.mock.calls[0][0].embeds, components: unqBtn.update.mock.calls[0][0].components },
             update: jest.fn(async () => {}),
             reply: jest.fn(async () => {})
         };
-        await handleAntiRaidAlertUnlockButton(client, unlBtn, 'ALL', 'BOTH', 'atk');
-        expect(await getActiveActionLock(client, 'atk', 'DATA_DELETION')).toBeNull();
-        expect(unlBtn.update.mock.calls[0][0].components).toEqual([]);
+        await handleAntiRaidAlertUnlockButton(client, unlServerBtn, 'DATA-DELETION', 'SERVER', '0');
+        expect(await getActiveActionLock(client, 'atk', 'DATA-DELETION')).toBeNull();
+        expect(unlServerBtn.update.mock.calls[0][0].components).toEqual([]);
     });
 
     test('concurrent burst is serialized so requests cannot race past maxActions', async () => {
@@ -599,7 +600,7 @@ describe('Hierarchy fallback, self-void guard, and manual commands', () => {
 
         await checkAndRecordAntiRaid(client, { guild, actor: atk.user, action: 'PROMOTION' });
         await checkAndRecordAntiRaid(client, { guild, actor: atk.user, action: 'PROMOTION' });
-        expect(storedMsg.components[0].components).toHaveLength(2);
+        expect(storedMsg.components[0].components).toHaveLength(3);
 
         // Partial resolution: unquarantine + clear user locks; SERVER lock stays active
         const cmdInt = { guild, member: owner, user: owner.user, editReply: jest.fn(async () => {}) };

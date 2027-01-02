@@ -43,6 +43,59 @@ const {
 const { checkAndRecordAntiRaid } = require('./antiRaid');
 
 const inFlightExtensions = new Set();
+const creatingStatusUsers = new Set();
+
+function capEmbedValue(text, max = 1024) {
+    const str = String(text ?? '');
+    return str.length > max ? `${str.slice(0, max - 3)}...` : str;
+}
+
+async function stripRoleFromSuspendedProfile(StaffProfile, userId, roleId) {
+    if (!StaffProfile?.findByPk || !roleId) return;
+    const profile = await StaffProfile.findByPk(userId);
+    if (!profile?.isSuspended || !profile.suspendedRoles) return;
+    try {
+        const parsed = JSON.parse(profile.suspendedRoles);
+        if (!Array.isArray(parsed) || !parsed.includes(roleId)) return;
+        const filtered = parsed.filter(id => id !== roleId);
+        await profile.update({ suspendedRoles: JSON.stringify(filtered) });
+    } catch {
+        // Leave suspendedRoles untouched if malformed
+    }
+}
+
+async function syncAfterStatusEnded(client, req, member) {
+    const statusCfg = getConfig(client, 'status') || {};
+    const LoaRequest = client.models['staff-management-system']['LoaRequest'];
+    const StaffProfile = client.models['staff-management-system']['StaffProfile'];
+    const otherActive = LoaRequest?.findOne
+        ? await LoaRequest.findOne({
+            where: {
+                userId: req.userId,
+                status: { [Op.in]: ACTIVE_DB_STATUSES },
+                endDate: { [Op.gt]: new Date() },
+                ...(req.id !== undefined ? { id: { [Op.ne]: req.id } } : {})
+            },
+            order: [['createdAt', 'DESC']]
+        })
+        : null;
+
+    await StaffProfile.update(
+        { activityStatus: otherActive ? otherActive.type : 'ACTIVE' },
+        { where: { userId: req.userId } }
+    );
+
+    const roleId = statusCfg[req.type === 'LOA' ? 'loaRole' : 'raRole'];
+    const otherRoleId = otherActive ? statusCfg[otherActive.type === 'LOA' ? 'loaRole' : 'raRole'] : null;
+    if (roleId && roleId !== otherRoleId) {
+        const profile = StaffProfile?.findByPk ? await StaffProfile.findByPk(req.userId) : null;
+        if (profile?.isSuspended) {
+            await stripRoleFromSuspendedProfile(StaffProfile, req.userId, roleId);
+        } else if (member) {
+            await member.roles.remove(roleId).catch(() => {});
+        }
+    }
+}
 
 const ACTIVE_DB_STATUSES = ['ACTIVE', 'APPROVED'];
 const OPEN_DB_STATUSES = ['PENDING', 'SCHEDULED', 'ACTIVE', 'APPROVED'];
@@ -171,7 +224,7 @@ async function sendExpiryReminderDm(client, request) {
         '%note%': formatNote(request.note)
     };
 
-    const msgOpts = await embedTypeUntrusted(prepareEmbedTemplate(statusConfig.expiryReminderMessage), placeholders, ['%reason%', '%note%'], client);
+    const msgOpts = await embedTypeUntrusted(prepareEmbedTemplate(statusConfig.expiryReminderMessage), placeholders, ['%reason%', '%note%']);
     if (!msgOpts) return;
     if (msgOpts.content?.trim() === '') delete msgOpts.content;
 
@@ -216,10 +269,12 @@ async function logStatusChange(client, type, action, data) {
             }))
             .addFields({
                 name: localize('staff-management-system', 'log-info-hdr', { label }),
-                value: `**${localize('staff-management-system', 'general-start')}:** ${dateToDiscordTimestamp(new Date(data.startDate), 'F')}\n` +
+                value: capEmbedValue(
+                    `**${localize('staff-management-system', 'general-start')}:** ${dateToDiscordTimestamp(new Date(data.startDate), 'F')}\n` +
                     `**${localize('staff-management-system', 'general-end')}:** ${dateToDiscordTimestamp(new Date(data.endDate), 'F')}\n` +
                     `**${localize('staff-management-system', 'general-rsn')}:** ${data.reason || localize('staff-management-system', 'none-provided')}\n` +
                     `**${localize('staff-management-system', 'label-note')}:** ${formatNote(data.note)}`
+                )
             });
     } else if (action === 'end') {
         embed.setTitle(localize('staff-management-system', 'log-end-title', { label, username }))
@@ -227,17 +282,19 @@ async function logStatusChange(client, type, action, data) {
             .setDescription(localize('staff-management-system', 'log-end-desc', { label, mention }))
             .addFields({
                 name: localize('staff-management-system', 'log-info-hdr', { label }),
-                value: `**${localize('staff-management-system', 'general-started')}:** ${dateToDiscordTimestamp(new Date(data.startDate), 'F')}\n` +
+                value: capEmbedValue(
+                    `**${localize('staff-management-system', 'general-started')}:** ${dateToDiscordTimestamp(new Date(data.startDate), 'F')}\n` +
                     `**${localize('staff-management-system', 'general-ended')}:** ${dateToDiscordTimestamp(new Date(), 'F')}\n` +
                     `**${localize('staff-management-system', 'general-req-reason')}:** ${data.reqReason}\n` +
                     `**${localize('staff-management-system', 'label-note')}:** ${formatNote(data.note)}\n` +
                     `**${localize('staff-management-system', 'general-rsn')}:** ${data.reason || localize('staff-management-system', 'none-provided')}`
+                )
             });
     } else if (action === 'adjusted') {
         embed.setTitle(localize('staff-management-system', 'log-adj-title', { label, username }))
             .setColor('Yellow')
             .setDescription(localize('staff-management-system', 'log-adj-desc', { label, mention, executor: data.executorId }))
-            .addFields({ name: localize('staff-management-system', 'log-changes'), value: data.changesText });
+            .addFields({ name: localize('staff-management-system', 'log-changes'), value: capEmbedValue(data.changesText) });
     }
 
     applyFooter(client, embed);
@@ -376,7 +433,8 @@ async function activateStatusRequest(client, request, opts = {}) {
     ]);
 
     const member = opts.member || await fetchMember(client.guilds.cache.get(client.guildID), request.userId);
-    if (member && roleId) await member.roles.add(roleId).catch(() => {});
+    const profile = StaffProfile?.findByPk ? await StaffProfile.findByPk(request.userId) : null;
+    if (member && roleId && !profile?.isSuspended) await member.roles.add(roleId).catch(() => {});
 
     scheduleStatusReminder(client, request);
     scheduleStatusExpiry(client, request);
@@ -398,14 +456,20 @@ async function activateStatusRequest(client, request, opts = {}) {
 
 async function expireStatusRequest(client, req) {
     cancelStatusJobs(req.id);
-    const [, , member] = await Promise.all([
-        req.update({ status: 'EXPIRED' }),
-        client.models['staff-management-system']['StaffProfile'].update(
-            { activityStatus: 'ACTIVE' },
-            { where: { userId: req.userId } }
-        ),
-        fetchMember(client.guilds.cache.get(client.guildID), req.userId)
-    ]);
+    const LoaRequest = client.models['staff-management-system']['LoaRequest'];
+    if (typeof LoaRequest.update === 'function' && req.id !== undefined) {
+        const res = await LoaRequest.update(
+            { status: 'EXPIRED' },
+            { where: { id: req.id, status: { [Op.in]: ['ACTIVE', 'APPROVED', 'SCHEDULED'] } } }
+        );
+        const affected = Array.isArray(res) ? res[0] : res;
+        if (affected === 0) return;
+        req.status = 'EXPIRED';
+    } else {
+        await req.update({ status: 'EXPIRED' });
+    }
+    const member = await fetchMember(client.guilds.cache.get(client.guildID), req.userId);
+    await syncAfterStatusEnded(client, req, member);
 
     const sideTasks = [
         logStatusChange(client, req.type, 'end', {
@@ -419,9 +483,6 @@ async function expireStatusRequest(client, req) {
     ];
 
     if (member) {
-        const roleKey = req.type === 'LOA' ? 'loaRole' : 'raRole';
-        const roleId = getConfig(client, 'status')?.[roleKey];
-        if (roleId) sideTasks.push(member.roles.remove(roleId).catch(() => {}));
         sideTasks.push(sendStatusDm(member.user, req.type, 'ended'));
     }
 
@@ -522,6 +583,13 @@ async function handleStatusRequest(client, interaction, type, durationInput, rea
     }
 
     const cleanReason = String(reason || '').trim();
+    if (!cleanReason) {
+        return interaction.editReply({
+            content: localize('staff-management-system', 'err-empty-field', {
+                field: localize('staff-management-system', 'general-rsn')
+            })
+        });
+    }
     if (cleanReason.length > 1024) {
         return interaction.editReply({
             content: localize('staff-management-system', 'err-field-too-long', {
@@ -545,41 +613,52 @@ async function handleStatusRequest(client, interaction, type, durationInput, rea
         return interaction.editReply({ content: localize('staff-management-system', parsedStart.error) });
     }
 
-    const LoaRequest = client.models['staff-management-system']['LoaRequest'];
-    if (await LoaRequest.findOne({
-        where: {
-            userId: interaction.user.id,
-            type,
-            status: { [Op.in]: OPEN_DB_STATUSES },
-            endDate: { [Op.gt]: new Date() }
-        }
-    })) {
+    const lockKey = `${interaction.user.id}:${type}`;
+    if (creatingStatusUsers.has(lockKey)) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-status-exists', { type }) });
     }
+    creatingStatusUsers.add(lockKey);
+    try {
+        const LoaRequest = client.models['staff-management-system']['LoaRequest'];
+        if (await LoaRequest.findOne({
+            where: {
+                userId: interaction.user.id,
+                type,
+                status: { [Op.in]: OPEN_DB_STATUSES },
+                endDate: { [Op.gt]: new Date() }
+            }
+        })) {
+            return interaction.editReply({ content: localize('staff-management-system', 'err-status-exists', { type }) });
+        }
 
-    const { startDate, isFuture } = parsedStart;
-    const endDate = new Date(startDate.getTime() + days * 24 * 60 * 60 * 1000);
-    const cleanNote = cleanNoteCheck;
-    const needsApproval = isLoa ? config.requireLoaApproval !== false : config.requireRaApproval !== false;
-    const initialStatus = needsApproval ? 'PENDING' : (isFuture ? 'SCHEDULED' : 'ACTIVE');
+        const { startDate, isFuture } = parsedStart;
+        const endDate = new Date(startDate.getTime() + days * 24 * 60 * 60 * 1000);
+        const cleanNote = cleanNoteCheck;
+        const needsApproval = isLoa ? config.requireLoaApproval !== false : config.requireRaApproval !== false;
+        const initialStatus = needsApproval ? 'PENDING' : (isFuture ? 'SCHEDULED' : 'ACTIVE');
 
-    const reqPayload = {
-        userId: interaction.user.id,
-        type,
-        reason: cleanReason,
-        note: cleanNote,
-        startDate,
-        endDate,
-        status: initialStatus,
-        reminderSent: false
-    };
-    const created = await LoaRequest.create(reqPayload);
-    const req = created && created.userId ? created : { ...reqPayload, ...(created || {}) };
+        const reqPayload = {
+            userId: interaction.user.id,
+            type,
+            reason: cleanReason,
+            note: cleanNote,
+            startDate,
+            endDate,
+            status: initialStatus,
+            reminderSent: false
+        };
+        const created = await LoaRequest.create(reqPayload);
+        const req = created && created.userId ? created : { ...reqPayload, ...(created || {}) };
 
-    const logChannelId = getSafeChannelId(config.statusLogChannel);
-    if (logChannelId && needsApproval) {
-        const channel = await fetchChannel(interaction.guild, logChannelId);
-        if (channel) {
+        if (needsApproval) {
+            const logChannelId = getSafeChannelId(config.statusLogChannel);
+            const channel = logChannelId ? await fetchChannel(interaction.guild, logChannelId) : null;
+            if (!channel) {
+                if (typeof created?.destroy === 'function') await created.destroy().catch(() => {});
+                return interaction.editReply({
+                    content: localize('staff-management-system', 'err-status-log-send')
+                });
+            }
             const embed = new EmbedBuilder()
                 .setTitle(localize('staff-management-system', 'status-request-title', { type }))
                 .setColor('Blue')
@@ -599,30 +678,38 @@ async function handleStatusRequest(client, interaction, type, durationInput, rea
                 new ButtonBuilder().setCustomId(`staff-mgmt_deny_${req.id}`).setLabel(localize('staff-management-system', 'btn-deny')).setStyle(ButtonStyle.Danger)
             );
             const sentMsg = await channel.send({ embeds: [embed.toJSON()], components: [row.toJSON()] }).catch(() => null);
-            if (sentMsg && typeof req.update === 'function') {
+            if (!sentMsg) {
+                if (typeof created?.destroy === 'function') await created.destroy().catch(() => {});
+                return interaction.editReply({
+                    content: localize('staff-management-system', 'err-status-log-send')
+                });
+            }
+            if (typeof req.update === 'function') {
                 await req.update({ logChannelId: channel.id, logMessageId: sentMsg.id }).catch(() => {});
             }
         }
-    }
 
-    if (!needsApproval) {
-        if (initialStatus === 'ACTIVE') {
-            await activateStatusRequest(client, req, { member: interaction.member, user: interaction.user, approverId: null });
-        } else {
-            scheduleStatusStart(client, req);
-            scheduleStatusExpiry(client, req);
+        if (!needsApproval) {
+            if (initialStatus === 'ACTIVE') {
+                await activateStatusRequest(client, req, { member: interaction.member, user: interaction.user, approverId: null });
+            } else {
+                scheduleStatusStart(client, req);
+                scheduleStatusExpiry(client, req);
+            }
         }
+
+        const stateText = needsApproval
+            ? localize('staff-management-system', 'state-pending')
+            : (isFuture
+                ? localize('staff-management-system', 'state-scheduled', { date: dateToDiscordTimestamp(startDate, 'D') })
+                : localize('staff-management-system', 'state-auto'));
+
+        await interaction.editReply({
+            content: localize('staff-management-system', 'success-status-request', { type, state: stateText })
+        });
+    } finally {
+        creatingStatusUsers.delete(lockKey);
     }
-
-    const stateText = needsApproval
-        ? localize('staff-management-system', 'state-pending')
-        : (isFuture
-            ? localize('staff-management-system', 'state-scheduled', { date: dateToDiscordTimestamp(startDate, 'D') })
-            : localize('staff-management-system', 'state-auto'));
-
-    await interaction.editReply({
-        content: localize('staff-management-system', 'success-status-request', { type, state: stateText })
-    });
 }
 
 function buildStatusViewPayload(client, viewerUser, targetUser, type, request, totalCount = 0) {
@@ -712,6 +799,13 @@ async function handleStatusView(client, interaction, type, targetUser) {
 }
 
 async function handleStatusList(client, interaction, type, filter) {
+    const config = getConfig(client, 'status');
+    if (!isStatusTypeEnabled(config, type)) {
+        return interaction.editReply({ content: localize('staff-management-system', 'err-status-disabled', { type }) });
+    }
+    if (!checkStaffPermissions(interaction.member, getConfig(client, 'configuration'), 'staff')) {
+        return interaction.editReply({ content: localize('staff-management-system', 'err-gen-no-perm') });
+    }
     const LoaRequest = client.models['staff-management-system']['LoaRequest'];
     const now = new Date();
     const cutoff = new Date();
@@ -743,20 +837,27 @@ async function handleStatusList(client, interaction, type, filter) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-no-recs') });
     }
 
+    const lines = rows.map(r => {
+        const icon = STATUS_ICONS[r.status] || '❓';
+        const startLine = r.startDate ? `${localize('staff-management-system', 'general-start')}: ${formatDate(r.startDate)}\n` : '';
+        return `**<@${r.userId}>** ${icon} (${formatStatusLabel(r.status)})\n` +
+            startLine +
+            `${localize('staff-management-system', 'label-end')}: ${formatDate(r.endDate)}`;
+    });
+    let description = '';
+    for (const line of lines) {
+        const next = description ? `${description}\n\n${line}` : line;
+        if (next.length > 4090) {
+            description = `${description}\n...`;
+            break;
+        }
+        description = next;
+    }
+
     const embed = new EmbedBuilder()
         .setTitle(title)
         .setColor('Blue')
-        .setDescription(
-            rows.map(r => {
-                const icon = STATUS_ICONS[r.status] || '❓';
-                const startLine = r.startDate ? `${localize('staff-management-system', 'general-start')}: ${formatDate(r.startDate)}\n` : '';
-                return `**<@${r.userId}>** ${icon} (${formatStatusLabel(r.status)})\n` +
-                    startLine +
-                    `${localize('staff-management-system', 'label-end')}: ${formatDate(r.endDate)}\n` +
-                    `${localize('staff-management-system', 'general-rsn')}: ${r.reason || localize('staff-management-system', 'info-none')}\n` +
-                    `${localize('staff-management-system', 'label-note')}: ${formatNote(r.note)}`;
-            }).join('\n\n')
-        );
+        .setDescription(description || localize('staff-management-system', 'info-none'));
 
     applyFooter(client, embed);
     await interaction.editReply({ embeds: [embed.toJSON()] });
@@ -799,12 +900,14 @@ async function handleStatusManage(client, interaction, targetMember, type) {
     embed.addFields({
         name: localize('staff-management-system', 'manage-active-details', { label: meta.label }),
         value: activeRequest
-            ? `**${localize('staff-management-system', 'general-start')}:** ${formatDate(activeRequest.startDate)}\n` +
-              `**${localize('staff-management-system', 'general-end')}:** ${formatDate(activeRequest.endDate)}\n` +
-              `**${localize('staff-management-system', 'label-stat')}:** ${formatStatusLabel(activeRequest.status)}\n` +
-              `**${localize('staff-management-system', 'label-appr-by')}:** ${getApproverText(activeRequest)}\n` +
-              `**${localize('staff-management-system', 'general-rsn')}:** ${activeRequest.reason || localize('staff-management-system', 'info-none')}\n` +
-              `**${localize('staff-management-system', 'label-note')}:** ${formatNote(activeRequest.note)}`
+            ? capEmbedValue(
+                `**${localize('staff-management-system', 'general-start')}:** ${formatDate(activeRequest.startDate)}\n` +
+                `**${localize('staff-management-system', 'general-end')}:** ${formatDate(activeRequest.endDate)}\n` +
+                `**${localize('staff-management-system', 'label-stat')}:** ${formatStatusLabel(activeRequest.status)}\n` +
+                `**${localize('staff-management-system', 'label-appr-by')}:** ${getApproverText(activeRequest)}\n` +
+                `**${localize('staff-management-system', 'general-rsn')}:** ${activeRequest.reason || localize('staff-management-system', 'info-none')}\n` +
+                `**${localize('staff-management-system', 'label-note')}:** ${formatNote(activeRequest.note)}`
+            )
             : localize('staff-management-system', 'manage-no-active-user', { label: meta.label })
     });
 
@@ -832,6 +935,9 @@ async function handleStatusManage(client, interaction, targetMember, type) {
 
 // ---------- Supervisor end / extend / history ----------
 async function handleStatusEnd(interaction, type) {
+    if (interaction.client && !checkStaffPermissions(interaction.member, getConfig(interaction.client, 'configuration'), 'supervisor')) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-perm'), flags: MessageFlags.Ephemeral });
+    }
     const meta = getStatusMeta(type);
     const requestId = interaction.customId.split('_')[2];
     if (requestId === 'none') {
@@ -846,6 +952,7 @@ async function handleStatusEnd(interaction, type) {
             .setCustomId('end_reason')
             .setLabel(localize('staff-management-system', 'modal-end-early-reason'))
             .setStyle(TextInputStyle.Paragraph)
+            .setMaxLength(1000)
             .setRequired(true)
     ));
     return interaction.showModal(modal);
@@ -855,10 +962,24 @@ async function handleStatusEndSubmit(client, interaction, type) {
     if (!checkStaffPermissions(interaction.member, getConfig(client, 'configuration'), 'supervisor')) {
         return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-perm'), flags: MessageFlags.Ephemeral });
     }
+    const reason = String(interaction.fields.getTextInputValue('end_reason') || '').trim();
+    if (!reason) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-empty-field', { field: localize('staff-management-system', 'general-rsn') }),
+            flags: MessageFlags.Ephemeral
+        });
+    }
+    if (reason.length > 1024) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-field-too-long', { field: localize('staff-management-system', 'general-rsn'), max: 1024 }),
+            flags: MessageFlags.Ephemeral
+        });
+    }
     await interaction.deferUpdate();
 
     const meta = getStatusMeta(type);
-    const request = await client.models['staff-management-system']['LoaRequest'].findByPk(interaction.customId.split('_')[2]);
+    const LoaRequest = client.models['staff-management-system']['LoaRequest'];
+    const request = await LoaRequest.findByPk(interaction.customId.split('_')[2]);
     if (!request || TERMINAL_DB_STATUSES.includes(request.status)) {
         return interaction.followUp({ content: localize('staff-management-system', 'err-stat-inact', { label: meta.label }), flags: MessageFlags.Ephemeral });
     }
@@ -873,16 +994,21 @@ async function handleStatusEndSubmit(client, interaction, type) {
         return interaction.followUp({ content: arCheck.message, flags: MessageFlags.Ephemeral });
     }
 
-    const reason = interaction.fields.getTextInputValue('end_reason');
     cancelStatusJobs(request.id);
-    const [member] = await Promise.all([
-        fetchMember(interaction.guild, request.userId),
-        request.update({ status: 'ENDED_EARLY', endDate: new Date() }),
-        client.models['staff-management-system']['StaffProfile'].update(
-            { activityStatus: 'ACTIVE' },
-            { where: { userId: request.userId } }
-        )
-    ]);
+    if (typeof LoaRequest.update === 'function') {
+        const res = await LoaRequest.update(
+            { status: 'ENDED_EARLY', endDate: new Date() },
+            { where: { id: request.id, status: { [Op.in]: OPEN_DB_STATUSES } } }
+        );
+        const affected = Array.isArray(res) ? res[0] : res;
+        if (affected === 0) {
+            return interaction.followUp({ content: localize('staff-management-system', 'err-stat-inact', { label: meta.label }), flags: MessageFlags.Ephemeral });
+        }
+    } else {
+        await request.update({ status: 'ENDED_EARLY', endDate: new Date() });
+    }
+    const member = await fetchMember(interaction.guild, request.userId);
+    await syncAfterStatusEnded(client, request, member);
 
     const sideTasks = [
         logStatusChange(client, type, 'end', {
@@ -895,15 +1021,13 @@ async function handleStatusEndSubmit(client, interaction, type) {
         updateStatusBoard(client, type)
     ];
     if (member) {
-        const roleId = getConfig(client, 'status')[meta.roleKey];
-        if (roleId) sideTasks.push(member.roles.remove(roleId).catch(() => {}));
         sideTasks.push(sendStatusDm(member.user, type, 'ended_early', { ender: interaction.user.tag, reason }));
     }
     await Promise.all(sideTasks);
 
     const updatedEmbed = EmbedBuilder.from(interaction.message.embeds[0])
         .setColor('Grey')
-        .setDescription(localize('staff-management-system', 'status-ended-embed-desc', { label: meta.label, user: interaction.user.tag, reason }))
+        .setDescription(localize('staff-management-system', 'status-ended-embed-desc', { label: meta.label, user: interaction.user.tag, reason }).slice(0, 4096))
         .spliceFields(0, 1, {
             name: localize('staff-management-system', 'manage-active-details', { label: meta.label }),
             value: localize('staff-management-system', 'manage-no-active-user', { label: meta.label })
@@ -919,6 +1043,9 @@ async function handleStatusEndSubmit(client, interaction, type) {
 }
 
 async function handleStatusExtend(interaction, type) {
+    if (interaction.client && !checkStaffPermissions(interaction.member, getConfig(interaction.client, 'configuration'), 'supervisor')) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-perm'), flags: MessageFlags.Ephemeral });
+    }
     const meta = getStatusMeta(type);
     const requestId = interaction.customId.split('_')[2];
     if (requestId === 'none') {
@@ -986,6 +1113,18 @@ async function handleStatusExtendSubmit(client, interaction, type) {
     if (!request || TERMINAL_DB_STATUSES.includes(request.status)) {
         return interaction.followUp({ content: localize('staff-management-system', 'err-stat-inact', { label: meta.label }), flags: MessageFlags.Ephemeral });
     }
+    if (request.userId === interaction.user.id) {
+        return interaction.followUp({ content: localize('staff-management-system', 'err-self-action'), flags: MessageFlags.Ephemeral });
+    }
+
+    const days = parseInt(interaction.fields.getTextInputValue('extend_days'), 10);
+    const reason = String(interaction.fields.getTextInputValue('extend_reason') || '').trim();
+    if (!reason) {
+        return interaction.followUp({ content: localize('staff-management-system', 'err-empty-field', { field: localize('staff-management-system', 'general-rsn') }), flags: MessageFlags.Ephemeral });
+    }
+    if (isNaN(days) || days <= 0 || days > 180) {
+        return interaction.followUp({ content: localize('staff-management-system', 'err-inv-dur'), flags: MessageFlags.Ephemeral });
+    }
 
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
@@ -997,23 +1136,17 @@ async function handleStatusExtendSubmit(client, interaction, type) {
         return interaction.followUp({ content: arCheck.message, flags: MessageFlags.Ephemeral });
     }
 
-    const days = parseInt(interaction.fields.getTextInputValue('extend_days'), 10);
-    const reason = interaction.fields.getTextInputValue('extend_reason');
-    if (isNaN(days) || days <= 0 || days > 180) {
-        return interaction.followUp({ content: localize('staff-management-system', 'err-inv-dur'), flags: MessageFlags.Ephemeral });
-    }
-
     const newEndDate = await applyExtension(client, request, days, reason, interaction.user);
     const updatedEmbed = EmbedBuilder.from(interaction.message.embeds[0]).spliceFields(0, 1, {
         name: localize('staff-management-system', 'manage-active-details', { label: meta.label }),
-        value: localize('staff-management-system', 'mod-stat-ext', {
+        value: capEmbedValue(localize('staff-management-system', 'mod-stat-ext', {
             s: formatDate(request.startDate),
             e: formatDate(newEndDate),
             d: days,
             t: formatStatusLabel(request.status),
             a: getApproverText(request),
             r: request.reason || localize('staff-management-system', 'info-none')
-        })
+        }))
     });
     return interaction.editReply({
         embeds: [updatedEmbed.toJSON()],
@@ -1022,9 +1155,10 @@ async function handleStatusExtendSubmit(client, interaction, type) {
 }
 
 async function generateStatusHistoryResponse(client, targetUser, page = 1, type) {
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
     const meta = getStatusMeta(type);
     const limit = 5;
-    const offset = (page - 1) * limit;
+    const offset = (safePage - 1) * limit;
 
     const { count, rows } = await client.models['staff-management-system']['LoaRequest'].findAndCountAll({
         where: { userId: targetUser.id, type },
@@ -1046,19 +1180,21 @@ async function generateStatusHistoryResponse(client, targetUser, page = 1, type)
 
     rows.forEach((req, index) => embed.addFields({
         name: `${STATUS_ICONS[req.status] ?? '❓'} ${meta.label} #${offset + index + 1} - ${formatStatusLabel(req.status)}`,
-        value: `**${localize('staff-management-system', 'general-start')}:** ${formatDate(req.startDate)}\n` +
+        value: capEmbedValue(
+            `**${localize('staff-management-system', 'general-start')}:** ${formatDate(req.startDate)}\n` +
             `**${localize('staff-management-system', 'general-end')}:** ${formatDate(req.endDate)}\n` +
             `**${localize('staff-management-system', 'label-appr-by')}:** ${getApproverText(req)}\n` +
             `**${localize('staff-management-system', 'general-rsn')}:** ${req.reason || localize('staff-management-system', 'info-none')}\n` +
             `**${localize('staff-management-system', 'label-note')}:** ${formatNote(req.note)}`
+        )
     }));
-    embed.addFields({ name: '\u200b', value: localize('staff-management-system', 'page-count', { page, total: totalPages }) });
+    embed.addFields({ name: '\u200b', value: localize('staff-management-system', 'page-count', { page: safePage, total: totalPages }) });
 
     const row = buildPaginationRow(
-        `staff-mgmt_${meta.actionPrefix}-hist_${targetUser.id}_${page - 1}`,
+        `staff-mgmt_${meta.actionPrefix}-hist_${targetUser.id}_${safePage - 1}`,
         `${meta.actionPrefix}_hist_page_count`,
-        `staff-mgmt_${meta.actionPrefix}-hist_${targetUser.id}_${page + 1}`,
-        page,
+        `staff-mgmt_${meta.actionPrefix}-hist_${targetUser.id}_${safePage + 1}`,
+        safePage,
         totalPages
     );
     return { embeds: [embed.toJSON()], components: [row.toJSON()] };
@@ -1085,17 +1221,25 @@ async function handleStatusApproveButton(client, interaction, requestId) {
     if (!checkStaffPermissions(interaction.member, configuration, 'supervisor')) {
         return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-perm'), flags: MessageFlags.Ephemeral });
     }
+    await interaction.deferUpdate();
 
     const request = await LoaRequest.findByPk(requestId);
-    if (!request) return interaction.reply({ content: localize('staff-management-system', 'err-no-req'), flags: MessageFlags.Ephemeral });
+    if (!request) return interaction.followUp({ content: localize('staff-management-system', 'err-no-req'), flags: MessageFlags.Ephemeral });
     if (request.status !== 'PENDING') {
-        return interaction.reply({ content: localize('staff-management-system', 'err-req-hndl', { status: formatStatusLabel(request.status) }), flags: MessageFlags.Ephemeral });
+        return interaction.followUp({ content: localize('staff-management-system', 'err-req-hndl', { status: formatStatusLabel(request.status) }), flags: MessageFlags.Ephemeral });
+    }
+    if (request.userId === interaction.user.id) {
+        return interaction.followUp({ content: localize('staff-management-system', 'err-self-action'), flags: MessageFlags.Ephemeral });
     }
 
     const now = new Date();
     if (new Date(request.endDate) <= now) {
-        await request.update({ status: 'EXPIRED' });
-        return interaction.reply({ content: localize('staff-management-system', 'err-req-expired'), flags: MessageFlags.Ephemeral });
+        if (typeof LoaRequest.update === 'function') {
+            await LoaRequest.update({ status: 'EXPIRED' }, { where: { id: request.id, status: 'PENDING' } });
+        } else {
+            await request.update({ status: 'EXPIRED' });
+        }
+        return interaction.followUp({ content: localize('staff-management-system', 'err-req-expired'), flags: MessageFlags.Ephemeral });
     }
 
     const arCheck = await checkAndRecordAntiRaid(client, {
@@ -1105,10 +1249,9 @@ async function handleStatusApproveButton(client, interaction, requestId) {
         summary: `Approved ${request.type} request #${request.id} for <@${request.userId}>`
     });
     if (!arCheck.allowed) {
-        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+        return interaction.followUp({ content: arCheck.message, flags: MessageFlags.Ephemeral });
     }
 
-    await interaction.deferUpdate();
     const isFuture = new Date(request.startDate) > now;
     const nextStatus = isFuture ? 'SCHEDULED' : 'ACTIVE';
     if (typeof LoaRequest.update === 'function') {
@@ -1170,6 +1313,9 @@ async function handleStatusDenyButton(client, interaction, requestId) {
     if (request.status !== 'PENDING') {
         return interaction.reply({ content: localize('staff-management-system', 'err-req-hndl', { status: formatStatusLabel(request.status) }), flags: MessageFlags.Ephemeral });
     }
+    if (request.userId === interaction.user.id) {
+        return interaction.reply({ content: localize('staff-management-system', 'err-self-action'), flags: MessageFlags.Ephemeral });
+    }
 
     const modal = new ModalBuilder().setCustomId(`staff-mgmt_loa-deny_${requestId}`).setTitle(localize('staff-management-system', 'mod-deny-req'));
     modal.addComponents(new ActionRowBuilder().addComponents(
@@ -1184,6 +1330,12 @@ async function handleStatusDenySubmit(client, interaction, requestId) {
     }
 
     const reason = String(interaction.fields.getTextInputValue('reason') || '').trim();
+    if (!reason) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-empty-field', { field: localize('staff-management-system', 'general-rsn') }),
+            flags: MessageFlags.Ephemeral
+        });
+    }
     if (reason.length > 1024) {
         return interaction.reply({
             content: localize('staff-management-system', 'err-field-too-long', {
@@ -1193,11 +1345,15 @@ async function handleStatusDenySubmit(client, interaction, requestId) {
             flags: MessageFlags.Ephemeral
         });
     }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const LoaRequest = client.models['staff-management-system']['LoaRequest'];
     const request = await LoaRequest.findByPk(requestId);
-    if (!request) return interaction.reply({ content: localize('staff-management-system', 'err-no-req'), flags: MessageFlags.Ephemeral });
+    if (!request) return interaction.editReply({ content: localize('staff-management-system', 'err-no-req') });
     if (request.status !== 'PENDING') {
-        return interaction.reply({ content: localize('staff-management-system', 'err-req-hndl', { status: formatStatusLabel(request.status) }), flags: MessageFlags.Ephemeral });
+        return interaction.editReply({ content: localize('staff-management-system', 'err-req-hndl', { status: formatStatusLabel(request.status) }) });
+    }
+    if (request.userId === interaction.user.id) {
+        return interaction.editReply({ content: localize('staff-management-system', 'err-self-action') });
     }
 
     const arCheck = await checkAndRecordAntiRaid(client, {
@@ -1207,7 +1363,7 @@ async function handleStatusDenySubmit(client, interaction, requestId) {
         summary: `Denied ${request.type} request #${request.id} for <@${request.userId}>`
     });
     if (!arCheck.allowed) {
-        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+        return interaction.editReply({ content: arCheck.message });
     }
 
     if (typeof LoaRequest.update === 'function') {
@@ -1217,9 +1373,8 @@ async function handleStatusDenySubmit(client, interaction, requestId) {
         );
         const affected = Array.isArray(res) ? res[0] : res;
         if (affected === 0) {
-            return interaction.reply({
-                content: localize('staff-management-system', 'err-req-hndl', { status: formatStatusLabel('DENIED') }),
-                flags: MessageFlags.Ephemeral
+            return interaction.editReply({
+                content: localize('staff-management-system', 'err-req-hndl', { status: formatStatusLabel('DENIED') })
             });
         }
     } else {
@@ -1236,23 +1391,40 @@ async function handleStatusDenySubmit(client, interaction, requestId) {
         );
     await interaction.message.edit({ embeds: [embed.toJSON()], components: [] }).catch(() => {});
 
-    return interaction.reply({ content: localize('staff-management-system', 'req-deny-by', { user: interaction.user.tag }), flags: MessageFlags.Ephemeral });
+    return interaction.editReply({ content: localize('staff-management-system', 'req-deny-by', { user: interaction.user.tag }) });
 }
 
 async function handleRequestCancel(client, interaction) {
     const requestId = interaction.customId.split('_')[2];
     const LoaRequest = client.models['staff-management-system']['LoaRequest'];
+    const canDefer = typeof interaction.deferUpdate === 'function';
+    if (canDefer) await interaction.deferUpdate();
+    const respondErr = (content) => canDefer
+        ? interaction.followUp({ content, flags: MessageFlags.Ephemeral })
+        : interaction.reply({ content, flags: MessageFlags.Ephemeral });
+
     const request = await LoaRequest.findByPk(requestId);
-    if (!request) return interaction.reply({ content: localize('staff-management-system', 'err-no-req'), flags: MessageFlags.Ephemeral });
+    if (!request) return respondErr(localize('staff-management-system', 'err-no-req'));
     if (request.userId !== interaction.user.id) {
-        return interaction.reply({ content: localize('staff-management-system', 'err-not-owner-req'), flags: MessageFlags.Ephemeral });
+        return respondErr(localize('staff-management-system', 'err-not-owner-req'));
     }
     if (!['PENDING', 'SCHEDULED'].includes(request.status)) {
-        return interaction.reply({ content: localize('staff-management-system', 'err-req-cannot-cancel'), flags: MessageFlags.Ephemeral });
+        return respondErr(localize('staff-management-system', 'err-req-cannot-cancel'));
     }
 
+    if (typeof LoaRequest.update === 'function') {
+        const res = await LoaRequest.update(
+            { status: 'CANCELLED' },
+            { where: { id: request.id, status: { [Op.in]: ['PENDING', 'SCHEDULED'] } } }
+        );
+        const affected = Array.isArray(res) ? res[0] : res;
+        if (affected === 0) {
+            return respondErr(localize('staff-management-system', 'err-req-cannot-cancel'));
+        }
+    } else {
+        await request.update({ status: 'CANCELLED' });
+    }
     cancelStatusJobs(request.id);
-    await request.update({ status: 'CANCELLED' });
     request.status = 'CANCELLED';
 
     if (request.logMessageId) {
@@ -1275,10 +1447,11 @@ async function handleRequestCancel(client, interaction) {
 
     const totalCount = await LoaRequest.count({ where: { userId: request.userId, type: request.type } });
     const payload = buildStatusViewPayload(client, interaction.user, interaction.user, request.type, request, totalCount);
-    await interaction.update({
+    const out = {
         content: localize('staff-management-system', 'succ-req-cancelled', { label: getStatusMeta(request.type).label }),
         ...payload
-    });
+    };
+    return canDefer ? interaction.editReply(out) : interaction.update(out);
 }
 
 async function handleUserExtendButton(client, interaction) {
@@ -1313,6 +1486,7 @@ async function handleUserExtendButton(client, interaction) {
                 .setCustomId('extend_reason')
                 .setLabel(localize('staff-management-system', 'modal-extend-reason'))
                 .setStyle(TextInputStyle.Paragraph)
+                .setMaxLength(1000)
                 .setRequired(true)
         )
     );
@@ -1335,6 +1509,9 @@ async function handleUserExtendSubmit(client, interaction) {
     const maxDays = statusConfig[meta.maxDaysKey] || (meta.isLoa ? 60 : 30);
     const days = parseInt(interaction.fields.getTextInputValue('extend_days'), 10);
     const reason = String(interaction.fields.getTextInputValue('extend_reason') || '').trim();
+    if (!reason) {
+        return interaction.editReply({ content: localize('staff-management-system', 'err-empty-field', { field: localize('staff-management-system', 'general-rsn') }) });
+    }
     if (isNaN(days) || days <= 0 || days > maxDays) {
         return interaction.editReply({ content: localize('staff-management-system', 'err-ext-max-days', { max: maxDays }) });
     }
@@ -1351,6 +1528,15 @@ async function handleUserExtendSubmit(client, interaction) {
     const newEndDate = new Date(new Date(request.endDate).getTime() + days * 24 * 60 * 60 * 1000);
 
     if (!needsApproval) {
+        const totalMs = newEndDate.getTime() - new Date(request.startDate).getTime();
+        if (Number.isFinite(totalMs) && totalMs > maxDays * 24 * 60 * 60 * 1000) {
+            return interaction.editReply({
+                content: localize('staff-management-system', 'err-ext-total-max', {
+                    label: meta.label,
+                    max: maxDays
+                })
+            });
+        }
         await applyExtension(client, request, days, reason, interaction.user);
         return interaction.editReply({
             content: localize('staff-management-system', 'succ-ext-applied', {
@@ -1362,27 +1548,34 @@ async function handleUserExtendSubmit(client, interaction) {
     }
 
     const logChannelId = getSafeChannelId(statusConfig.statusLogChannel);
-    if (logChannelId) {
-        const channel = await fetchChannel(interaction.guild, logChannelId);
-        if (channel) {
-            const embed = applyFooter(client, new EmbedBuilder()
-                .setTitle(localize('staff-management-system', 'ext-request-title', { label: meta.label }))
-                .setColor('Blue')
-                .setAuthor({ name: `Request ID: ${request.id}` })
-                .addFields(
-                    { name: localize('staff-management-system', 'status-req-user'), value: interaction.user.toString(), inline: true },
-                    { name: localize('staff-management-system', 'ext-req-days'), value: `+${days} ${localize('staff-management-system', 'label-days')}`, inline: true },
-                    { name: localize('staff-management-system', 'ext-req-cur-end'), value: formatDate(request.endDate), inline: true },
-                    { name: localize('staff-management-system', 'ext-req-new-end'), value: formatDate(newEndDate), inline: true },
-                    { name: localize('staff-management-system', 'general-rsn'), value: reason }
-                )
-            );
-            const row = new ActionRowBuilder().addComponents(
-                new ButtonBuilder().setCustomId(`staff-mgmt_ext-appr_${request.id}_${days}`).setLabel(localize('staff-management-system', 'btn-approve')).setStyle(ButtonStyle.Success),
-                new ButtonBuilder().setCustomId(`staff-mgmt_ext-deny_${request.id}`).setLabel(localize('staff-management-system', 'btn-deny')).setStyle(ButtonStyle.Danger)
-            );
-            channel.send({ embeds: [embed.toJSON()], components: [row.toJSON()] }).catch(() => {});
-        }
+    const channel = logChannelId ? await fetchChannel(interaction.guild, logChannelId) : null;
+    if (!channel) {
+        return interaction.editReply({
+            content: localize('staff-management-system', 'err-status-log-send')
+        });
+    }
+
+    const embed = applyFooter(client, new EmbedBuilder()
+        .setTitle(localize('staff-management-system', 'ext-request-title', { label: meta.label }))
+        .setColor('Blue')
+        .setAuthor({ name: `Request ID: ${request.id}` })
+        .addFields(
+            { name: localize('staff-management-system', 'status-req-user'), value: interaction.user.toString(), inline: true },
+            { name: localize('staff-management-system', 'ext-req-days'), value: `+${days} ${localize('staff-management-system', 'label-days')}`, inline: true },
+            { name: localize('staff-management-system', 'ext-req-cur-end'), value: formatDate(request.endDate), inline: true },
+            { name: localize('staff-management-system', 'ext-req-new-end'), value: formatDate(newEndDate), inline: true },
+            { name: localize('staff-management-system', 'general-rsn'), value: reason }
+        )
+    );
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`staff-mgmt_ext-appr_${request.id}_${days}`).setLabel(localize('staff-management-system', 'btn-approve')).setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`staff-mgmt_ext-deny_${request.id}`).setLabel(localize('staff-management-system', 'btn-deny')).setStyle(ButtonStyle.Danger)
+    );
+    const sentExt = await channel.send({ embeds: [embed.toJSON()], components: [row.toJSON()] }).catch(() => null);
+    if (!sentExt) {
+        return interaction.editReply({
+            content: localize('staff-management-system', 'err-status-log-send')
+        });
     }
 
     return interaction.editReply({
@@ -1439,13 +1632,24 @@ async function handleExtensionApprove(client, interaction) {
     if (!checkStaffPermissions(interaction.member, getConfig(client, 'configuration'), 'supervisor')) {
         return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-perm'), flags: MessageFlags.Ephemeral });
     }
+    await interaction.deferUpdate();
     const parts = interaction.customId.split('_');
     const requestId = parts[2];
     const days = parseInt(parts[3], 10);
-    const request = await client.models['staff-management-system']['LoaRequest'].findByPk(requestId);
-    if (!request) return interaction.reply({ content: localize('staff-management-system', 'err-no-req'), flags: MessageFlags.Ephemeral });
+    const statusConfig = getConfig(client, 'status') || {};
+    const LoaRequest = client.models['staff-management-system']['LoaRequest'];
+    const request = await LoaRequest.findByPk(requestId);
+    if (!request) return interaction.followUp({ content: localize('staff-management-system', 'err-no-req'), flags: MessageFlags.Ephemeral });
+    if (request.userId === interaction.user.id) {
+        return interaction.followUp({ content: localize('staff-management-system', 'err-self-action'), flags: MessageFlags.Ephemeral });
+    }
+    const meta = getStatusMeta(request.type);
+    const maxDays = statusConfig[meta.maxDaysKey] || (meta.isLoa ? 60 : 30);
+    if (!Number.isInteger(days) || days <= 0 || days > Math.max(maxDays, 180)) {
+        return interaction.followUp({ content: localize('staff-management-system', 'err-ext-invalid'), flags: MessageFlags.Ephemeral });
+    }
     if (TERMINAL_DB_STATUSES.includes(request.status) || new Date(request.endDate) <= new Date()) {
-        return interaction.reply({ content: localize('staff-management-system', 'err-stat-inact', { label: getStatusMeta(request.type).label }), flags: MessageFlags.Ephemeral });
+        return interaction.followUp({ content: localize('staff-management-system', 'err-stat-inact', { label: meta.label }), flags: MessageFlags.Ephemeral });
     }
 
     const arCheck = await checkAndRecordAntiRaid(client, {
@@ -1455,21 +1659,26 @@ async function handleExtensionApprove(client, interaction) {
         summary: `Approved extension (+${days}d) for ${request.type} request #${request.id}`
     });
     if (!arCheck.allowed) {
-        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+        return interaction.followUp({ content: arCheck.message, flags: MessageFlags.Ephemeral });
     }
 
     const claim = await claimExtensionMessage(client, interaction.message?.id, 'APPROVED', interaction.user.id);
     if (!claim.claimed) {
-        return interaction.reply({ content: localize('staff-management-system', 'err-ext-already-handled'), flags: MessageFlags.Ephemeral });
+        return interaction.followUp({ content: localize('staff-management-system', 'err-ext-already-handled'), flags: MessageFlags.Ephemeral });
     }
 
-    await interaction.deferUpdate();
+    const freshRequest = await LoaRequest.findByPk(requestId);
+    if (!freshRequest || TERMINAL_DB_STATUSES.includes(freshRequest.status) || new Date(freshRequest.endDate) <= new Date()) {
+        await releaseExtensionClaim(client, claim.key);
+        return interaction.followUp({ content: localize('staff-management-system', 'err-stat-inact', { label: meta.label }), flags: MessageFlags.Ephemeral });
+    }
+
     const reasonLabel = localize('staff-management-system', 'general-rsn');
     const reasonField = interaction.message.embeds?.[0]?.fields?.find(f => f.name === reasonLabel);
     const reason = reasonField?.value || localize('staff-management-system', 'none-provided');
 
     try {
-        await applyExtension(client, request, days, reason, interaction.user);
+        await applyExtension(client, freshRequest, days, reason, interaction.user);
     } catch (e) {
         await releaseExtensionClaim(client, claim.key);
         throw e;
@@ -1499,6 +1708,12 @@ async function handleExtensionDenySubmit(client, interaction) {
         return interaction.reply({ content: localize('staff-management-system', 'err-gen-no-perm'), flags: MessageFlags.Ephemeral });
     }
     const reason = String(interaction.fields.getTextInputValue('reason') || '').trim();
+    if (!reason) {
+        return interaction.reply({
+            content: localize('staff-management-system', 'err-empty-field', { field: localize('staff-management-system', 'general-rsn') }),
+            flags: MessageFlags.Ephemeral
+        });
+    }
     if (reason.length > 1024) {
         return interaction.reply({
             content: localize('staff-management-system', 'err-field-too-long', {
@@ -1508,9 +1723,13 @@ async function handleExtensionDenySubmit(client, interaction) {
             flags: MessageFlags.Ephemeral
         });
     }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const requestId = interaction.customId.split('_')[2];
     const request = await client.models['staff-management-system']['LoaRequest'].findByPk(requestId);
-    if (!request) return interaction.reply({ content: localize('staff-management-system', 'err-no-req'), flags: MessageFlags.Ephemeral });
+    if (!request) return interaction.editReply({ content: localize('staff-management-system', 'err-no-req') });
+    if (request.userId === interaction.user.id) {
+        return interaction.editReply({ content: localize('staff-management-system', 'err-self-action') });
+    }
 
     const arCheck = await checkAndRecordAntiRaid(client, {
         interaction,
@@ -1519,12 +1738,12 @@ async function handleExtensionDenySubmit(client, interaction) {
         summary: `Denied extension for ${request.type} request #${request.id}`
     });
     if (!arCheck.allowed) {
-        return interaction.reply({ content: arCheck.message, flags: MessageFlags.Ephemeral });
+        return interaction.editReply({ content: arCheck.message });
     }
 
     const claim = await claimExtensionMessage(client, interaction.message?.id, 'DENIED', interaction.user.id);
     if (!claim.claimed) {
-        return interaction.reply({ content: localize('staff-management-system', 'err-ext-already-handled'), flags: MessageFlags.Ephemeral });
+        return interaction.editReply({ content: localize('staff-management-system', 'err-ext-already-handled') });
     }
     if (claim.key) inFlightExtensions.delete(claim.key);
 
@@ -1538,7 +1757,7 @@ async function handleExtensionDenySubmit(client, interaction) {
             { name: localize('staff-management-system', 'general-rsn'), value: reason }
         );
     await interaction.message.edit({ embeds: [embed.toJSON()], components: [] }).catch(() => {});
-    return interaction.reply({ content: localize('staff-management-system', 'ext-deny-by', { user: interaction.user.tag }), flags: MessageFlags.Ephemeral });
+    return interaction.editReply({ content: localize('staff-management-system', 'ext-deny-by', { user: interaction.user.tag }) });
 }
 
 async function handleBoardRequestButton(client, interaction) {

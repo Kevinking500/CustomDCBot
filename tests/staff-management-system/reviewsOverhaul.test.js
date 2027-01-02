@@ -243,7 +243,7 @@ describe('Reviews overhaul & profile dropdown', () => {
         };
         await reviews.handleReviewThanksSubmit(client, iFail, '1');
         expect(iFail.editReply).not.toHaveBeenCalled();
-        expect(iFail.reply).toHaveBeenCalledWith(expect.objectContaining({
+        expect(iFail.followUp).toHaveBeenCalledWith(expect.objectContaining({
             content: expect.stringContaining('err-dm-closed')
         }));
 

@@ -448,7 +448,7 @@ describe('Promotion approval system', () => {
 
         const lowApprInt = makeInteraction(mgmt, guild);
         await handlePromotionApproveButton(client, lowApprInt, 1);
-        expect(lowApprInt.reply).toHaveBeenCalledWith(expect.objectContaining({
+        expect(lowApprInt.followUp).toHaveBeenCalledWith(expect.objectContaining({
             content: 'staff-management-system.err-promo-role-hier'
         }));
         expect(target.roles.add).not.toHaveBeenCalled();
@@ -472,7 +472,7 @@ describe('Promotion approval system', () => {
         guild.roles.cache.set('r-managed', managedRole);
         const managedInt = makeInteraction(owner, guild);
         await handlePromotionApproveButton(client, managedInt, 2);
-        expect(managedInt.reply).toHaveBeenCalledWith(expect.objectContaining({
+        expect(managedInt.followUp).toHaveBeenCalledWith(expect.objectContaining({
             content: 'staff-management-system.err-promo-managed-role'
         }));
     });

@@ -40,7 +40,7 @@ const ENCRYPTED_FIELDS = [
         module: 'staff-management-system',
         model: 'LoaRequest',
         name: 'StaffManagementLoaRequest',
-        fields: {reason: 'string', rejectionReason: 'string'}
+        fields: {reason: 'string', rejectionReason: 'string', note: 'string'}
     },
     {
         module: 'staff-management-system',
@@ -52,13 +52,19 @@ const ENCRYPTED_FIELDS = [
         module: 'staff-management-system',
         model: 'StaffProfile',
         name: 'StaffManagementProfile',
-        fields: {customIntro: 'string', customNickname: 'string'}
+        fields: {customIntro: 'string', customNickname: 'string', reviewBlockReason: 'string'}
     },
     {
         module: 'staff-management-system',
         model: 'StaffReview',
         name: 'StaffManagementReview',
         fields: {comment: 'string'}
+    },
+    {
+        module: 'staff-management-system',
+        model: 'DutyMeta',
+        name: 'StaffManagementDutyMeta',
+        fields: {value: 'string'}
     },
     {module: null, model: 'ChannelLock', name: 'ChannelLock', fields: {lockReason: 'string'}}
 ];

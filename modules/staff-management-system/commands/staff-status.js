@@ -121,7 +121,8 @@ module.exports.config = {
                                 type: 'STRING',
                                 name: 'reason',
                                 description: localize('staff-management-system', 'cmd-desc-loar-reason'),
-                                required: true
+                                required: true,
+                                maxLength: 1000
                             },
                             {
                                 type: 'STRING',
@@ -133,7 +134,8 @@ module.exports.config = {
                                 type: 'STRING',
                                 name: 'note',
                                 description: localize('staff-management-system', 'cmd-desc-loar-note'),
-                                required: false
+                                required: false,
+                                maxLength: 1000
                             }
                         ]
                     },
@@ -217,7 +219,8 @@ module.exports.config = {
                                 type: 'STRING',
                                 name: 'reason',
                                 description: localize('staff-management-system', 'cmd-desc-rar-reason'),
-                                required: true
+                                required: true,
+                                maxLength: 1000
                             },
                             {
                                 type: 'STRING',
@@ -229,7 +232,8 @@ module.exports.config = {
                                 type: 'STRING',
                                 name: 'note',
                                 description: localize('staff-management-system', 'cmd-desc-rar-note'),
-                                required: false
+                                required: false,
+                                maxLength: 1000
                             }
                         ]
                     },

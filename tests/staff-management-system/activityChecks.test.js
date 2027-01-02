@@ -497,7 +497,10 @@ describe('AC reworked features: ID param, message links, View Respondents button
         expect(jobNames).toEqual(expect.arrayContaining(['staff-mgmt-ac-end-77', 'staff-mgmt-ac-reminder-77']));
 
         await mgmt.sendActivityCheckReminder(client, checkRecord);
-        expect(recordUpdate).toHaveBeenCalledWith({reminderSent: true});
+        expect(client.models['staff-management-system'].ActivityCheck.update).toHaveBeenCalledWith(
+            {reminderSent: true},
+            expect.objectContaining({where: expect.objectContaining({id: 77, status: 'ACTIVE', reminderSent: false})})
+        );
         expect(reminderChannel.send).toHaveBeenCalledTimes(1);
         expect(embedTypeV2).toHaveBeenCalledWith(
             'rem-tpl',
@@ -848,7 +851,8 @@ describe('AC Detailed Analysis (buildAcAnalysis & handleAcAnalysisButton)', () =
                 findByPk: jest.fn().mockResolvedValue({id: 1, status: 'ENDED', expectedCount: null, respondedCount: null})
             })
         });
-        const i1 = {guild: {id: 'g1'}, reply: jest.fn().mockResolvedValue()};
+        const supMember = {permissions: {has: () => true}, roles: {cache: {some: () => false}}};
+        const i1 = {guild: {id: 'g1'}, member: supMember, reply: jest.fn().mockResolvedValue()};
         await mgmt.handleAcAnalysisButton(legacyClient, i1, '1');
         expect(i1.reply).toHaveBeenCalledWith(expect.objectContaining({
             content: 'staff-management-system.err-ac-analysis-na'
@@ -861,7 +865,7 @@ describe('AC Detailed Analysis (buildAcAnalysis & handleAcAnalysisButton)', () =
                 findAll: jest.fn().mockResolvedValue([check])
             })
         });
-        const i2 = {guild: {id: 'g1'}, reply: jest.fn().mockResolvedValue()};
+        const i2 = {guild: {id: 'g1'}, member: supMember, reply: jest.fn().mockResolvedValue()};
         await mgmt.handleAcAnalysisButton(client, i2, '2');
         const embed = i2.reply.mock.calls[0][0].embeds[0];
         expect(embed.title).toBe('staff-management-system.ac-analysis-title(id=2)');

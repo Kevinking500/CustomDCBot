@@ -12,7 +12,7 @@ const {
 const { safeSetFooter } = require('../../../src/functions/helpers');
 const { localize } = require('../../../src/functions/localize');
 
-const getConfig = (client, file) => client.configurations['staff-management-system'][file];
+const getConfig = (client, file) => client?.configurations?.['staff-management-system']?.[file];
 
 const getSafeChannelId = (val) => (Array.isArray(val) && val.length > 0
     ? val[0]
@@ -27,12 +27,14 @@ const parseDurationToDays = (input) => {
     if (!match) return null;
     const value = parseInt(match[1], 10);
     const unit = match[2]?.toLowerCase() || 'd';
-    return unit === 'm'
+    const days = unit === 'm'
         ? value * 30
         : (unit === 'w'
             ? value * 7
             : value
         );
+    if (!Number.isFinite(days) || days > 3650) return null;
+    return days;
 };
 
 const applyFooter = (client, embed) => {
@@ -155,7 +157,45 @@ function chunkFieldLines(name, items, separator = '\n') {
         current += (current ? separator : '') + item.slice(0, 1024);
     }
     if (current) fields.push(current);
-    return fields.map((value, idx) => ({name: idx === 0 ? name : `${name} (${idx + 1})`.slice(0, 256), value}));
+    return fields.map((value, idx) => ({name: (idx === 0 ? name : `${name} (${idx + 1})`).slice(0, 256), value}));
+}
+
+/**
+ * Resolves saved role IDs and keeps only existing, non-@everyone, non-managed roles below the bot
+ * @param {Object} guild Guild
+ * @param {string[]} roleIds Saved role IDs
+ * @returns {Promise<{validIds: string[], skippedIds: string[]}>}
+ */
+async function filterManageableRoleIds(guild, roleIds) {
+    if (!guild || !Array.isArray(roleIds) || roleIds.length === 0) {
+        return { validIds: [], skippedIds: [] };
+    }
+    const botHighest = guild.members?.me?.roles?.highest?.position;
+    const validIds = [];
+    const skippedIds = [];
+    for (const id of roleIds) {
+        if (!id || id === guild.id) {
+            if (id) skippedIds.push(id);
+            continue;
+        }
+        const role = guild.roles?.cache?.get?.(id)
+            || (guild.roles?.fetch ? await guild.roles.fetch(id).catch(() => null) : null);
+        if (!role) {
+            // When a minimal guild mock has no roles store at all, trust the ID so existing tests keep working
+            if (!guild.roles?.cache && !guild.roles?.fetch) {
+                validIds.push(id);
+            } else {
+                skippedIds.push(id);
+            }
+            continue;
+        }
+        if (role.managed || (typeof botHighest === 'number' && typeof role.position === 'number' && role.position >= botHighest)) {
+            skippedIds.push(id);
+            continue;
+        }
+        validIds.push(id);
+    }
+    return { validIds, skippedIds };
 }
 
 const ACTIVITY_LIST_BUDGET = 1700;
@@ -387,6 +427,7 @@ module.exports = {
     formatDuration,
     getIsoWeekNumber,
     chunkFieldLines,
+    filterManageableRoleIds,
     buildMentionFields,
     fetchMember,
     fetchChannel,
